@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { CURSOR_MARKER, Editor, SelectList, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, Editor, SelectList, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "pi-annotate-tui";
 import {
 	REVIEW_POLL_MS,
 	SOURCE_POLL_MS,

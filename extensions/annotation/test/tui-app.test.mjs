@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { stripVTControlCharacters } from "node:util";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { visibleWidth } from "pi-annotate-tui";
 import { AnnotationApp } from "../tui/app.mjs";
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 15));

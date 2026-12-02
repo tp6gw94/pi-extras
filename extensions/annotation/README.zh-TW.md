@@ -6,7 +6,7 @@
 
 ## 安裝
 
-請使用 Node.js 22.13 或更新版本。若要用 `/annotate-herdr`，請安裝 Herdr 桌面版。
+請使用 Node.js 22.19 或更新版本。若要用 `/annotate-herdr`，請安裝 Herdr 桌面版。
 
 如果還沒安裝，先在 Pi 執行 `pi install git:github.com/tp6gw94/pi-extras`。
 

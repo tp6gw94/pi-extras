@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { join, resolve } from "node:path";
-import { KeybindingsManager, ProcessTerminal, setKeybindings, TUI_KEYBINDINGS, TuiAltScreen } from "@earendil-works/pi-tui";
+import { KeybindingsManager, ProcessTerminal, setKeybindings, TUI_KEYBINDINGS, TuiAltScreen } from "pi-annotate-tui";
 import { AnnotationApp } from "../tui/app.mjs";
 import { agentDir } from "../tui/source.mjs";
 

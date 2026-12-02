@@ -108,4 +108,4 @@ npm run typecheck
 - `npm run typecheck` checks `ux` and `hooks` with `tsconfig.json`, and the other extensions with `tsconfig.extensions.json`.
 - `scripts/acceptance.sh` installs pi-extras from git into a throwaway home directory and checks what pi loads, with all extensions, with a settings filter, and after `pi config`.
 
-pi supplies `@earendil-works/pi-coding-agent`, `@earendil-works/pi-tui` and `typebox` to extensions. They are peer dependencies. The coding-agent minimum is 1.3.0 because automatic handoff uses its custom-message startup lifecycle. The only bundled runtime dependency is `croner` (for cron in `rpc-subagents`), pinned to an exact version.
+pi supplies `@earendil-works/pi-coding-agent`, `@earendil-works/pi-tui` and `typebox` to extensions. They are peer dependencies. The coding-agent minimum is 1.3.0 because automatic handoff uses its custom-message startup lifecycle. `rpc-subagents` uses a pinned version of `croner`. The standalone `pi-annotate` CLI uses its own copy of `pi-tui`, installed as `pi-annotate-tui` so it can run outside Pi.

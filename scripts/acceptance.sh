@@ -47,6 +47,14 @@ pi install "$SRC" >"$OUT/install.log" 2>&1
 tail -1 "$OUT/install.log"
 cp "$SETTINGS" "$OUT/settings-installed.json"
 
+ANNOTATOR="$HOME/.pi/agent/git/github.com/tp6gw94/pi-extras/extensions/annotation/bin/pi-annotate.mjs"
+if node "$ANNOTATOR" --help >"$OUT/annotator-help.txt" 2>&1 && grep -q '^Usage: pi-annotate' "$OUT/annotator-help.txt"; then
+	echo 'PASS standalone annotator starts after Git install'
+else
+	echo "FAIL standalone annotator; see $OUT/annotator-help.txt"
+	fail=1
+fi
+
 capture_start "$OUT/1-all.txt"
 expect_loaded "1 install" "$OUT/1-all.txt" "${ALL[@]}"
 SEVEN=(annotation hooks inline-skills resume-handoff rpc-subagents skill-name-normalizer ux)
