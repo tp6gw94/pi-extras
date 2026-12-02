@@ -1,10 +1,12 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
+import { AGENT_TOKEN_HEADER } from "./agent.ts";
 import { ReviewError } from "./review.ts";
 import type { SnapshotItem } from "./snapshot.ts";
 
 export const TOKEN_HEADER = "x-annotate-token";
+export { AGENT_TOKEN_HEADER };
 export const MAX_BODY_BYTES = 1024 * 1024;
 export const DEFAULT_PORT = 4747;
 export const PORT_ATTEMPTS = 10;
@@ -58,6 +60,8 @@ export interface AnnotateServer {
 	readonly version: number;
 	enableReview(sessionId: string, request: (body?: unknown) => unknown): string;
 	disableReview(): void;
+	enableAgent(sessionId: string, request: (body?: unknown) => unknown): string;
+	disableAgent(token: string): void;
 	update(items: SnapshotItem[]): Update | undefined;
 	close(reason: CloseReason): void;
 	park(): void;
@@ -188,6 +192,7 @@ export async function startAnnotateServer(options: AnnotateServerOptions): Promi
 	});
 	let current = fresh(options);
 	let native: { token: string; request(body?: unknown): unknown } | undefined;
+	const agents = new Map<string, { sessionId: string; request(body?: unknown): unknown }>();
 	let version = 1;
 	let phase: Phase = "bound";
 	let port = 0;
@@ -200,6 +205,7 @@ export async function startAnnotateServer(options: AnnotateServerOptions): Promi
 		if (phase === "closed") return;
 		phase = "closed";
 		native = undefined;
+		agents.clear();
 		for (const wake of [...waiters, ...held]) wake();
 		server.close();
 		for (const socket of sockets) socket.destroy();
@@ -220,6 +226,7 @@ export async function startAnnotateServer(options: AnnotateServerOptions): Promi
 		if (phase !== "parked") return;
 		retired.set(current.token, current.binding.sessionId);
 		native = undefined;
+		agents.clear();
 		current = fresh(binding);
 		version += 1;
 		phase = "bound";
@@ -323,6 +330,33 @@ export async function startAnnotateServer(options: AnnotateServerOptions): Promi
 		});
 	};
 
+	const agentAllowed = (token: string | undefined, pathSession: string, capability: { sessionId: string } | undefined) =>
+		capability !== undefined && token !== undefined && capability === agents.get(token) && capability.sessionId === pathSession
+		&& phase === "bound" && current.binding.isCurrent();
+
+	const handleAgent = (req: IncomingMessage, res: ServerResponse, pathSession: string, token: string | undefined): void => {
+		const capability = token === undefined ? undefined : agents.get(token);
+		if (!capability || capability.sessionId !== pathSession) return sendJson(res, 403, { error: "Invalid capability." });
+		if (!agentAllowed(token, pathSession, capability)) return sendJson(res, 410, { error: SESSION_SWITCHED });
+		if (req.method !== "POST") return sendJson(res, 405, { error: "method not allowed" });
+		if (!isJson(req)) return sendJson(res, 415, { error: "Expected JSON." });
+		readBody(req, res, (text) => {
+			let body: unknown;
+			try {
+				body = JSON.parse(text);
+			} catch {
+				return sendJson(res, 400, { error: "Invalid JSON." });
+			}
+			if (!agentAllowed(token, pathSession, capability)) return sendJson(res, 403, { error: "Invalid capability." });
+			try {
+				sendJson(res, 200, capability.request(body));
+			} catch (error) {
+				if (error instanceof ReviewError) return sendJson(res, 409, { error: error.message });
+				failed(res);
+			}
+		});
+	};
+
 	const handleEvents = (query: URLSearchParams, req: IncomingMessage, res: ServerResponse, pathSession: string, token: string | undefined) => {
 		const after = Number(query.get("after") ?? Number.NaN);
 		if (!Number.isInteger(after) || after < 0) return sendJson(res, 400, { error: "after must be a version number" });
@@ -371,14 +405,18 @@ export async function startAnnotateServer(options: AnnotateServerOptions): Promi
 			return;
 		}
 		const endpoint = parts[2];
+		const given = req.headers[TOKEN_HEADER];
+		const token = Array.isArray(given) ? given[0] : given;
+		if (endpoint === "agent") {
+			const agentToken = req.headers[AGENT_TOKEN_HEADER];
+			return handleAgent(req, res, pathSession, Array.isArray(agentToken) ? agentToken[0] : agentToken);
+		}
 		const known = endpoint === "snapshot" || endpoint === "events" || (endpoint === "review" && native !== undefined);
 		if (!known) {
 			sendJson(res, 404, { error: "not found" });
 			req.resume();
 			return;
 		}
-		const given = req.headers[TOKEN_HEADER];
-		const token = Array.isArray(given) ? given[0] : given;
 		if (endpoint === "review") {
 			const nativeAccess = native !== undefined && sameToken(token, native.token) && pathSession === current.binding.sessionId;
 			const sameOrigin = req.headers.origin === undefined || req.headers.origin === `http://127.0.0.1:${port}`;
@@ -439,6 +477,15 @@ export async function startAnnotateServer(options: AnnotateServerOptions): Promi
 		},
 		disableReview() {
 			native = undefined;
+		},
+		enableAgent(sessionId, request) {
+			if (phase !== "bound" || sessionId !== current.binding.sessionId || !current.binding.isCurrent()) throw new SessionSwitchedError();
+			const token = randomBytes(24).toString("base64url");
+			agents.set(token, { sessionId, request });
+			return token;
+		},
+		disableAgent(token) {
+			agents.delete(token);
 		},
 		update,
 		close,

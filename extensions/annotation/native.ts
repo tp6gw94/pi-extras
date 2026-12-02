@@ -3,8 +3,10 @@ import { existsSync, readFileSync } from "node:fs";
 import { link, lstat, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { RpcClient, buildSessionProjection, getPackageDir, parseSessionEntries, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { fileURLToPath } from "node:url";
+import { RpcClient, buildSessionProjection, getPackageDir, parseSessionEntries, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { captureBranch, writeChildSession } from "../rpc-subagents/snapshot.mjs";
+import { AGENT_ENDPOINT_TOKEN, AGENT_ENDPOINT_URL, AGENT_TOOL_NAME, type AgentEndpoint } from "./agent.ts";
 import { ReviewError, type ChildPublicationAttempt, type Model, type ThreadPrompt } from "./review.ts";
 
 const TURN_TIMEOUT_MS = 600000;
@@ -30,15 +32,17 @@ function hasOriginalPrompt(file: string, original: string) {
 	});
 }
 
-export async function childTurn(ctx: ExtensionContext, file: string, model: Model, create: boolean, prompt: ThreadPrompt, signal: AbortSignal, publication: ChildPublicationAttempt) {
+export async function childTurn(ctx: ExtensionContext, file: string, model: Model, create: boolean, prompt: ThreadPrompt, signal: AbortSignal, publication: ChildPublicationAttempt, agent?: AgentEndpoint) {
 	signal.throwIfAborted();
+	let childSessionId = prompt.childSessionId;
 	if (create) {
-		const template = captureBranch(ctx.sessionManager, model, buildSessionProjection);
+		const template = prompt.destination === "new" ? undefined : captureBranch(ctx.sessionManager, model, buildSessionProjection);
 		const staged = `${file}.${randomUUID()}.tmp`;
 		try {
-			await writeChildSession(staged, { cwd: ctx.cwd, template });
+			const child = await writeChildSession(staged, { cwd: ctx.cwd, template });
 			signal.throwIfAborted();
-			publication.recordIntent();
+			childSessionId = child.sessionId;
+			publication.recordIntent(child.entryCount, childSessionId);
 			try {
 				await link(staged, file);
 			} catch (error) {
@@ -52,12 +56,24 @@ export async function childTurn(ctx: ExtensionContext, file: string, model: Mode
 	if (!existsSync(file)) throw new ReviewError("The original child session is unavailable.");
 	signal.throwIfAborted();
 
+	const extension = fileURLToPath(new URL("./fork-extension.ts", import.meta.url));
 	const client = new RpcClient({
 		cliPath: join(getPackageDir(), "dist/cli.js"),
 		cwd: ctx.cwd,
 		provider: model.provider,
 		model: model.id,
-		args: ["--session", file, "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-approve", "--tools", "read,grep,find,ls"],
+		env: agent ? { [AGENT_ENDPOINT_URL]: agent.url, [AGENT_ENDPOINT_TOKEN]: agent.token } : undefined,
+		args: [
+			"--session", file,
+			"--no-extensions",
+			"--no-mcp",
+			"--no-skills",
+			"--no-prompt-templates",
+			"--no-themes",
+			"--no-approve",
+			"--tools", agent ? `read,grep,find,ls,${AGENT_TOOL_NAME}` : "read,grep,find,ls",
+			...(agent ? ["--extension", extension] : []),
+		],
 	});
 	const deadline = AbortSignal.any([signal, AbortSignal.timeout(TURN_TIMEOUT_MS)]);
 	const liveness = new AbortController();
@@ -101,7 +117,7 @@ export async function childTurn(ctx: ExtensionContext, file: string, model: Mode
 	const run = async () => {
 		const state = await client.getState();
 		deadline.throwIfAborted();
-		if (state.sessionFile !== file || state.model?.provider !== model.provider || state.model.id !== model.id) {
+		if (state.sessionFile !== file || (childSessionId !== undefined && state.sessionId !== childSessionId) || state.model?.provider !== model.provider || state.model.id !== model.id) {
 			throw new ReviewError("The selected session or model is unavailable.");
 		}
 		await client.setAutoRetry(false);
@@ -141,44 +157,4 @@ export async function childTurn(ctx: ExtensionContext, file: string, model: Mode
 		unsubscribe();
 		await client.stop();
 	}
-}
-
-type Space = { id: string; tabs: { id: string; terminals?: { terminal: string }[] }[] };
-
-export async function launchTab(pi: ExtensionAPI, sessionId: string, connectionFile: string, signal: AbortSignal, terminal?: string, tab?: string) {
-	const command = async (...args: string[]): Promise<Record<string, unknown>> => {
-		signal.throwIfAborted();
-		const result = await pi.exec("herdr-app", args, { timeout: 15000, signal });
-		signal.throwIfAborted();
-		if (result.code !== 0) throw new Error("Herdr command failed.");
-		const malformed = new Error(`Herdr ${args.slice(0, 2).join(" ")} returned malformed JSON output.`);
-		let value;
-		try {
-			value = JSON.parse(result.stdout);
-		} catch {
-			throw malformed;
-		}
-		if (!value || typeof value !== "object" || Array.isArray(value)) throw malformed;
-		if (value.error) throw new Error("Herdr rejected the command.");
-		return value;
-	};
-
-	const listed = (await command("ls")).spaces;
-	if (!Array.isArray(listed) || listed.some((space) => !space || typeof space.id !== "string" || (!space.id.includes("/") && !Array.isArray(space.tabs)))) {
-		throw new Error("Herdr ls returned malformed space data.");
-	}
-	const spaces: Space[] = listed.filter((space) => !space.id.includes("/"));
-	const existing = tab && spaces.find((space) => space.tabs.some((entry) => entry.id === tab));
-	if (existing && tab) {
-		await command("do", "space.select", JSON.stringify({ id: existing.id }));
-		await command("do", "tab.select", JSON.stringify({ id: tab }));
-		return tab;
-	}
-
-	const holdsTerminal = (space: Space) => space.tabs.some((entry) => entry.terminals?.some((slot) => slot.terminal === terminal));
-	const space = terminal && spaces.find(holdsTerminal)?.id;
-	if (terminal && !space) throw new Error("Herdr cannot locate the source terminal.");
-	const opened = await command("do", "tab.new", JSON.stringify({ space, mod: "pi-annotate", props: { sessionId, connectionFile }, focus: true }));
-	if (typeof opened.tab !== "string" || !opened.tab.trim()) throw new Error("Herdr tab.new response contains no tab ID.");
-	return opened.tab;
 }

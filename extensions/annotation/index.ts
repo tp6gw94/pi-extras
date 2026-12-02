@@ -1,9 +1,12 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
-import { childTurn, launchTab } from "./native.ts";
+import { AGENT_TOOL_DEFINITION, AGENT_TOOL_NAME, formatAgentResult } from "./agent.ts";
+import { launchTab } from "./herdr-launch.ts";
+import { childTurn } from "./native.ts";
+import { createOriginalDelivery } from "./original.ts";
 import { annotationsText, type Annotation } from "./quote.ts";
 import { openReview, publishJson, ReviewError } from "./review.ts";
 import { type AnnotateServer, type SessionBinding, preferredPort, SessionSwitchedError, startAnnotateServer } from "./server.ts";
@@ -12,7 +15,7 @@ import { buildSnapshot } from "./snapshot.ts";
 const ACTIVE = Symbol.for("tp6gw94.pi-extras.annotation.server");
 
 type GlobalWithServer = typeof globalThis & {
-	[ACTIVE]?: { server: AnnotateServer; handoff?: { adopt?: (server: AnnotateServer) => void } };
+	[ACTIVE]?: { server: AnnotateServer; closeReview(): Promise<void>; handoff?: { adopt?: (server: AnnotateServer) => void } };
 };
 const store = globalThis as GlobalWithServer;
 
@@ -97,14 +100,28 @@ export default function annotation(pi: ExtensionAPI, deps: AnnotationDeps = {}):
 		};
 	};
 
+	const setMainTool = (active: boolean) => {
+		const tools = pi.getActiveTools();
+		if (active && !tools.includes(AGENT_TOOL_NAME)) pi.setActiveTools([...tools, AGENT_TOOL_NAME]);
+		else if (!active && tools.includes(AGENT_TOOL_NAME)) pi.setActiveTools(tools.filter((name) => name !== AGENT_TOOL_NAME));
+	};
+
 	const release = (server: AnnotateServer) => {
-		if (mine === server) mine = undefined;
 		if (store[ACTIVE]?.server === server) delete store[ACTIVE];
+		if (mine === server) {
+			mine = undefined;
+			unpublish(nativeSource);
+			setMainTool(false);
+		}
 	};
 
 	const start = async (ctx: ExtensionContext): Promise<AnnotateServer> => {
-		const previous = store[ACTIVE]?.server;
-		if (previous && !previous.closed) previous.close("replaced");
+		const previous = store[ACTIVE];
+		if (previous && !previous.server.closed) {
+			const closing = previous.closeReview();
+			previous.server.close("replaced");
+			await closing;
+		}
 		const server = await startAnnotateServer({
 			...bind(ctx),
 			onClose: () => release(server),
@@ -112,7 +129,7 @@ export default function annotation(pi: ExtensionAPI, deps: AnnotationDeps = {}):
 			longPollMs: deps.longPollMs,
 		});
 		mine = server;
-		store[ACTIVE] = { server };
+		store[ACTIVE] = { server, closeReview };
 		return server;
 	};
 
@@ -120,83 +137,159 @@ export default function annotation(pi: ExtensionAPI, deps: AnnotationDeps = {}):
 		sessionId: string;
 		controller: AbortController;
 		owner?: ReturnType<typeof openReview>;
+		registration?: string;
 		launching?: Promise<void>;
 	};
 	type MainDispatch = { source: NativeSource; text: string; accept?: () => void };
 	const mainDispatch = new AsyncLocalStorage<MainDispatch>();
+	const original = createOriginalDelivery(pi, { acceptanceTimeoutMs: deps.sendReceiptTimeoutMs });
+	let legacyPending: MainDispatch | undefined;
 	let nativeSource: NativeSource | undefined;
+	pi.registerTool({
+		...AGENT_TOOL_DEFINITION,
+		defaultActive: false,
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const source = nativeSource;
+			const server = running();
+			if (!source?.owner || !server || source.sessionId !== server.sessionId || ctx.sessionManager.getSessionId() !== source.sessionId) {
+				throw new Error("No active Herdr review is bound to this source session.");
+			}
+			const result = source.owner.agent({ kind: "main" })(params);
+			return { content: [{ type: "text", text: formatAgentResult(result) }], details: { result } };
+		},
+	});
+	function unpublish(source: NativeSource | undefined) {
+		if (source?.registration) {
+			rmSync(source.registration, { force: true });
+			delete source.registration;
+		}
+	}
+
+	async function closeReview() {
+		const source = nativeSource;
+		nativeSource = undefined;
+		source?.controller.abort();
+		unpublish(source);
+		await source?.owner?.close();
+	}
+
+	const sourceFor = (ctx: ExtensionContext) => {
+		const sessionId = ctx.sessionManager.getSessionId();
+		const source: NativeSource = nativeSource ??= { sessionId, controller: new AbortController() };
+		if (source.sessionId !== sessionId) throw new SessionSwitchedError();
+		return source;
+	};
+
+	const connect = async (ctx: ExtensionContext, source: NativeSource) => {
+		const { sessionId, controller: { signal } } = source;
+		let server = running();
+		if (!server && !starting) {
+			closeWhenStarted = false;
+			starting = start(ctx).finally(() => { starting = undefined; });
+		}
+		server ??= await starting!;
+		if (closeWhenStarted) server.close("end");
+		if (signal.aborted || server.closed) return;
+		if (server.sessionId !== sessionId) throw new SessionSwitchedError();
+		const dir = join(annotationDir, "herdr", createHash("sha256").update(sessionId).digest("hex"));
+		const isCurrent = () => !signal.aborted && running()?.sessionId === sessionId && ctx.sessionManager.getSessionId() === sessionId;
+		const openOwner = () => {
+			if (!isCurrent()) throw new ReviewError("Source session changed.");
+			if (source.owner) return source.owner;
+			source.owner = openReview(dir, {
+				items: () => buildSnapshot(ctx.sessionManager.getBranch()).items,
+				prepareDelivery: (items) => prepareEditorAppend(ctx, items),
+				prepareOriginal: (prompt, onReceiptDelay) => {
+					if (legacyPending) throw new ReviewError("Main Pi is busy.");
+					return original.prepare(ctx, prompt, isCurrent, onReceiptDelay);
+				},
+				prepareSend: (text) => {
+					if (!isCurrent()) throw new ReviewError("Source session changed.");
+					if (original.hasPending() || !ctx.isIdle() || ctx.hasPendingMessages()) throw new ReviewError("Main Pi is busy.");
+					return receiptSignal => {
+						const dispatch: MainDispatch = { source, text };
+						legacyPending = dispatch;
+						let cleanup!: () => void;
+						const accepted = new Promise<void>((resolve, reject) => {
+							const abort = () => {
+								cleanup();
+								reject(receiptSignal.reason);
+							};
+							cleanup = () => {
+								if (legacyPending === dispatch) legacyPending = undefined;
+								delete dispatch.accept;
+								receiptSignal.removeEventListener("abort", abort);
+							};
+							receiptSignal.addEventListener("abort", abort, { once: true });
+							dispatch.accept = () => {
+								cleanup();
+								resolve();
+							};
+						});
+						try {
+							mainDispatch.run(dispatch, () => pi.sendUserMessage(text, { expandPromptTemplates: false }));
+						} catch (error) {
+							cleanup();
+							throw error;
+						}
+						return accepted;
+					};
+				},
+				sendReceiptTimeoutMs: deps.sendReceiptTimeoutMs,
+				model: () => ctx.model,
+				run: async (file, model, create, prompt, turnSignal, publication) => {
+					const server = running();
+					if (!server || !isCurrent()) throw new ReviewError("Source session changed.");
+					if (prompt.destination === "new") return childTurn(ctx, file, model, create, prompt, turnSignal, publication);
+					const request = source.owner!.agent({ kind: "fork", threadId: prompt.threadId ?? "" });
+					const token = server.enableAgent(sessionId, request);
+					return childTurn(ctx, file, model, create, prompt, turnSignal, publication, {
+						url: `http://127.0.0.1:${server.port}/${encodeURIComponent(sessionId)}/api/agent`,
+						token,
+					}).finally(() => server.disableAgent(token));
+				},
+				reportPersistenceError: (message) => {
+					try {
+						ctx.ui.notify(message, "error");
+					} catch {}
+				},
+			});
+			setMainTool(true);
+			return source.owner;
+		};
+		const token = server.enableReview(sessionId, body => openOwner().handle(body));
+		const connection = { sessionId, port: server.port, token };
+		const live = join(annotationDir, "live");
+		mkdirSync(live, { recursive: true, mode: 0o700 });
+		source.registration ??= join(live, `${randomUUID()}.json`);
+		publishJson(source.registration, { ...connection, cwd: ctx.cwd, label: ctx.sessionManager.getSessionName?.() });
+		return { dir, connection, openOwner };
+	};
+
+	const advertise = async (ctx: ExtensionContext) => {
+		if (ctx.mode !== "tui" || env.SSH_CONNECTION || env.SSH_TTY) return;
+		try {
+			await connect(ctx, sourceFor(ctx));
+		} catch (error) {
+			ctx.ui.notify(`Annotation could not publish this Pi: ${error instanceof Error ? error.message : error}`, "warning");
+		}
+	};
+
 	pi.registerCommand("annotate-herdr", {
-		description: "Review this conversation in a local Herdr tab",
+		description: "Open the annotation TUI in a local Herdr terminal tab",
 		handler: async (_args, ctx) => {
 			if (!ctx.hasUI) return;
 			if (env.SSH_CONNECTION || env.SSH_TTY) return ctx.ui.notify("Herdr review requires a local Pi session.", "error");
-			const sessionId = ctx.sessionManager.getSessionId();
-			const source: NativeSource = nativeSource ??= { sessionId, controller: new AbortController() };
-			if (source.sessionId !== sessionId) throw new SessionSwitchedError();
+			const source = sourceFor(ctx);
 			const signal = source.controller.signal;
 			source.launching ??= (async () => {
-				let server = running();
-				if (!server && !starting) {
-					closeWhenStarted = false;
-					starting = start(ctx).finally(() => {
-						starting = undefined;
-					});
-				}
-				server ??= await starting!;
-				if (closeWhenStarted) {
-					server.close("end");
-					return;
-				}
-				if (signal.aborted || server.closed) return;
-				if (server.sessionId !== sessionId) throw new SessionSwitchedError();
-				const digest = createHash("sha256").update(sessionId).digest("hex");
-				const dir = join(annotationDir, "herdr", digest);
-				const ui = ctx.ui;
-				source.owner ??= openReview(dir, {
-					items: () => buildSnapshot(ctx.sessionManager.getBranch()).items,
-					prepareDelivery: (items) => prepareEditorAppend(ctx, items),
-					prepareSend: (text) => {
-						if (signal.aborted || running()?.sessionId !== sessionId || ctx.sessionManager.getSessionId() !== sessionId) throw new ReviewError("Source session changed.");
-						if (!ctx.isIdle() || ctx.hasPendingMessages()) throw new ReviewError("Main Pi is busy.");
-						return receiptSignal => {
-							const dispatch: MainDispatch = { source, text };
-							let cleanup!: () => void;
-							const accepted = new Promise<void>((resolve, reject) => {
-								const abort = () => {
-									cleanup();
-									reject(receiptSignal.reason);
-								};
-								cleanup = () => {
-									delete dispatch.accept;
-									receiptSignal.removeEventListener("abort", abort);
-								};
-								receiptSignal.addEventListener("abort", abort, { once: true });
-								dispatch.accept = () => {
-									cleanup();
-									resolve();
-								};
-							});
-							try {
-								mainDispatch.run(dispatch, () => pi.sendUserMessage(text, { expandPromptTemplates: false }));
-							} catch (error) {
-								cleanup();
-								throw error;
-							}
-							return accepted;
-						};
-					},
-					sendReceiptTimeoutMs: deps.sendReceiptTimeoutMs,
-					model: () => ctx.model,
-					run: (...args) => childTurn(ctx, ...args),
-					reportPersistenceError: (message) => {
-						try {
-							ui.notify(message, "error");
-						} catch {}
-					},
-				});
-				const connectionFile = join(dir, "connection.json");
-				publishJson(connectionFile, { sessionId, port: server.port, token: server.enableReview(sessionId, source.owner.handle) });
-				const tabFile = join(dir, "tab.json");
+				const live = await connect(ctx, source);
+				if (!live || signal.aborted) return;
+				const { dir, connection, openOwner } = live;
+				openOwner();
+				setMainTool(true);
+				publishJson(join(dir, "connection.json"), connection);
+				const tabFile = join(dir, "tui-tab.json");
 				let tab: string | undefined;
 				try {
 					const saved: unknown = JSON.parse(readFileSync(tabFile, "utf8"));
@@ -204,7 +297,7 @@ export default function annotation(pi: ExtensionAPI, deps: AnnotationDeps = {}):
 				} catch (error) {
 					if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 				}
-				const selected = await launchTab(pi, sessionId, connectionFile, signal, env.HC_TERMINAL_ID, tab);
+				const selected = await launchTab(pi, ctx.cwd, annotationDir, signal, env.HC_TERMINAL_ID, tab);
 				if (selected && !signal.aborted) publishJson(tabFile, selected);
 			})().catch((error) => {
 				if (!signal.aborted) throw error;
@@ -242,17 +335,26 @@ export default function annotation(pi: ExtensionAPI, deps: AnnotationDeps = {}):
 
 	pi.on("session_start", (_event, ctx) => {
 		const handoff = store[ACTIVE]?.handoff;
-		if (!handoff) return;
+		if (!handoff) return advertise(ctx);
 		handoff.adopt = (server) => {
 			server.rebind({ ...bind(ctx), onClose: () => release(server) });
 			mine = server;
+			const active = store[ACTIVE];
+			if (active?.server === server) active.closeReview = closeReview;
+			void advertise(ctx);
 		};
 	});
 
 	pi.on("session_shutdown", async () => {
+		if (mine) {
+			try {
+				setMainTool(false);
+			} catch {}
+		}
 		const source = nativeSource;
 		nativeSource = undefined;
 		source?.controller.abort();
+		unpublish(source);
 		const opening = starting;
 		if (opening) closeWhenStarted = true;
 		const server = mine;

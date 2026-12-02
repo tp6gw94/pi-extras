@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { AsyncResource } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -23,7 +23,7 @@ function deferred<T>() {
 type Handler = (args: string, ctx: any) => Promise<void>;
 type Listener = (event: unknown, ctx: any) => unknown;
 type Connection = { sessionId: string; port: number; token: string; file: string };
-type TabProps = { sessionId: string; connectionFile: string };
+type TerminalTab = { name: string; folder: string; argv: string[]; mod?: unknown; props?: unknown };
 
 interface Reply {
 	status: number;
@@ -78,6 +78,7 @@ function tempRoot(prefix: string): string {
 async function setup(options: {
 	env?: NodeJS.ProcessEnv;
 	hasUI?: boolean;
+	mode?: "tui" | "rpc";
 	editor?: string;
 	sessionId?: string;
 	annotationDir?: string;
@@ -92,7 +93,7 @@ async function setup(options: {
 	const notices: string[] = [];
 	const userMessages: { message: unknown; delivery: unknown }[] = [];
 	let emitDispatched: (event: unknown) => Promise<void>;
-	const tabs: TabProps[] = [];
+	const tabs: TerminalTab[] = [];
 	const execCalls: string[][] = [];
 	let editorText = options.editor ?? "";
 	let stale = false;
@@ -105,15 +106,19 @@ async function setup(options: {
 		execCalls.push(args);
 		if (args[0] === "ls") return { code: 0, stdout: '{"spaces":[]}', stderr: "", killed: false };
 		if (args[1] === "tab.new") {
-			const props = JSON.parse(args[2]!).props as TabProps;
-			tabs.push(props);
+			tabs.push(JSON.parse(args[2]!) as TerminalTab);
 			return { code: 0, stdout: JSON.stringify({ tab: `tab-${tabs.length}` }), stderr: "", killed: false };
 		}
 		return { code: 0, stdout: "{}", stderr: "", killed: false };
 	});
+	const tools = new Map<string, any>();
+	let activeTools = ["read", "bash", "edit", "write"];
 	const pi = {
 		registerCommand: (name: string, spec: { handler: Handler }) => commands.set(name, spec.handler),
 		registerShortcut: () => {},
+		registerTool: (definition: { name: string }) => tools.set(definition.name, definition),
+		getActiveTools: () => [...activeTools],
+		 setActiveTools: (names: string[]) => { activeTools = [...names]; },
 		exec,
 		on: (event: string, handler: Listener) => listeners.set(event, [...(listeners.get(event) ?? []), handler]),
 		sendUserMessage: (message: unknown, delivery: unknown) => {
@@ -128,6 +133,7 @@ async function setup(options: {
 	const ctx = {
 		newSession: options.newSession ?? (async () => ({ cancelled: false })),
 		hasUI: options.hasUI ?? true,
+		mode: options.mode,
 		isIdle: () => true,
 		hasPendingMessages: () => false,
 		cwd: "/work/project",
@@ -174,15 +180,18 @@ async function setup(options: {
 	};
 	const shutdown = () => emit("session_shutdown");
 	cleanups.push(shutdown);
-	const connection = (): Connection => {
-		const props = tabs.at(-1);
-		assert.ok(props, "no tab was opened");
-		return { ...JSON.parse(readFileSync(props.connectionFile, "utf8")), file: props.connectionFile };
+	const reviewDir = (id = sessionId) => join(annotationDir, "herdr", createHash("sha256").update(id).digest("hex"));
+	const connection = (id = sessionId): Connection => {
+		const file = join(reviewDir(id), "connection.json");
+		return { ...JSON.parse(readFileSync(file, "utf8")), file };
 	};
 	return {
 		ctx,
 		env,
 		commands,
+		tools,
+		activeTools: () => [...activeTools],
+		setActiveTools: pi.setActiveTools,
 		listeners,
 		notices,
 		userMessages,
@@ -205,7 +214,7 @@ async function setup(options: {
 		switchSession: (id: string) => {
 			sessionId = id;
 		},
-		reviewDir: (id = sessionId) => join(annotationDir, "herdr", createHash("sha256").update(id).digest("hex")),
+		reviewDir,
 	};
 }
 
@@ -227,10 +236,38 @@ describe("native command surface", () => {
 		assert.deepEqual(t.tabs, []);
 	});
 
-	it("opens one tab for concurrent calls and publishes the stable review connection", async () => {
+	it("publishes an authenticated live source on interactive startup and revokes it at shutdown", async () => {
+		const t = await setup({ mode: "tui" });
+		await t.emit("session_start");
+		const live = join(t.annotationDir, "live");
+		const [file, ...others] = readdirSync(live);
+		assert.ok(file);
+		assert.deepEqual(others, []);
+		const source = JSON.parse(readFileSync(join(live, file), "utf8"));
+		assert.equal(statSync(join(live, file)).mode & 0o777, 0o600);
+		assert.equal(source.cwd, "/work/project");
+		assert.equal(source.sessionId, "session-a");
+		assert.equal(t.execCalls.length, 0);
+		assert.equal(t.activeTools().includes("annotate_review"), false);
+		assert.equal((await call(source.port, source.sessionId, "GET", "snapshot", source.token)).status, 200);
+		assert.equal((await call(source.port, source.sessionId, "GET", "review", source.token)).status, 200);
+		assert.equal(t.activeTools().includes("annotate_review"), true);
+		await t.shutdown();
+		assert.deepEqual(readdirSync(live), []);
+	});
+
+	it("opens one terminal tab for concurrent calls and publishes the stable review connection", async () => {
 		const t = await setup();
 		await Promise.all([t.launch(), t.launch()]);
 		assert.equal(t.tabs.length, 1);
+		const tab = t.tabs[0]!;
+		assert.equal(tab.name, "Pi Annotation");
+		assert.equal(tab.folder, "/work/project");
+		assert.equal(tab.argv[0], process.execPath);
+		assert.match(tab.argv[1]!, /\/bin\/pi-annotate\.mjs$/);
+		assert.deepEqual(tab.argv.slice(2), ["--annotation-dir", t.annotationDir]);
+		assert.equal(tab.mod, undefined);
+		assert.equal(tab.props, undefined);
 		assert.equal(t.execCalls.filter((args) => args[0] === "do").length, 1);
 		const conn = t.connection();
 		assert.equal(conn.sessionId, "session-a");
@@ -255,18 +292,16 @@ describe("native command surface", () => {
 	it("reuses a cached tab and replaces malformed tab data", async () => {
 		const root = tempRoot("native-annotation-cache-");
 		let opened = 0;
-		let cacheFile: string | undefined;
 		const t = await setup({
 			annotationDir: join(root, "annotation"),
 			exec: async (_command, args) => {
 				if (args[0] === "ls") return { code: 0, stdout: '{"spaces":[]}', stderr: "", killed: false };
 				assert.equal(args[1], "tab.new");
-				cacheFile = join(dirname(JSON.parse(args[2]).props.connectionFile), "tab.json");
 				return { code: 0, stdout: JSON.stringify({ tab: `tab-${++opened}` }), stderr: "", killed: false };
 			},
 		});
 		await t.launch();
-		assert.ok(cacheFile);
+		const cacheFile = join(t.reviewDir(), "tui-tab.json");
 		for (const [saved, replacement] of [["{", "tab-2"], ['{"id":"stale"}', "tab-3"]] as const) {
 			writeFileSync(cacheFile, saved);
 			await t.launch();
@@ -288,7 +323,7 @@ describe("native command surface", () => {
 		});
 		const dir = t.reviewDir();
 		mkdirSync(dir, { recursive: true });
-		writeFileSync(join(dir, "tab.json"), JSON.stringify("tab-saved"));
+		writeFileSync(join(dir, "tui-tab.json"), JSON.stringify("tab-saved"));
 		await t.launch();
 		assert.deepEqual(calls.filter((args) => args[0] === "do").map((args) => args[1]), ["space.select", "tab.select"]);
 		assert.equal(calls.some((args) => args[1] === "tab.new"), false);
@@ -315,6 +350,45 @@ describe("native command surface", () => {
 });
 
 describe("native review protocol", () => {
+	it("activates the Main annotation tool only for a bound review and persists an immutable agent note", async () => {
+		const root = tempRoot("native-annotation-agent-tool-");
+		const t = await setup({ annotationDir: join(root, "annotation"), branch: [msg("u1", "user", "explain the cache")] });
+		const tool = t.tools.get("annotate_review");
+		assert.equal(tool.defaultActive, false);
+		assert.equal(t.activeTools().includes("annotate_review"), false);
+		await t.launch();
+		const conn = t.connection();
+		assert.equal(t.activeTools().includes("annotate_review"), true);
+		t.setActiveTools(["read"]);
+		await t.launch();
+		assert.deepEqual(t.activeTools(), ["read", "annotate_review"]);
+		const execute = (params: Record<string, unknown>) => tool.execute("call", params, undefined, undefined, t.ctx);
+		const anchor = { itemId: "u1", start: 0, end: 17, quote: "explain the cache" };
+		const pending = JSON.parse((await call(conn.port, conn.sessionId, "POST", "review", conn.token, { action: "save", anchor: { ...anchor, sourceText: anchor.quote }, text: "unsent draft" })).body).notes[0];
+		const list = JSON.parse((await execute({ action: "list" })).content[0].text);
+		assert.deepEqual(list.items.map((item: { id: string; lines: number }) => [item.id, item.lines]), [["u1", 1]]);
+		assert.deepEqual(list.notes, []);
+		const inspected = JSON.parse((await execute({ action: "inspect", itemId: "u1", offset: 1, limit: 1 })).content[0].text);
+		assert.deepEqual(inspected.lines, [{ line: 1, text: "explain the cache" }]);
+		const added = JSON.parse((await execute({ action: "add", itemId: "u1", line: 1, expectedText: "explain the cache", text: "main note" })).content[0].text);
+		assert.deepEqual(added.note, { id: added.noteId, status: "agent", anchor, text: "main note", author: { kind: "main" } });
+		assert.equal("notes" in added, false);
+		const replied = JSON.parse((await execute({ action: "reply", noteId: added.noteId, text: "main reply" })).content[0].text);
+		assert.deepEqual(replied.note, { id: replied.noteId, status: "agent", anchor, text: "main reply", author: { kind: "main" }, replyTo: added.noteId });
+		const review = JSON.parse((await call(conn.port, conn.sessionId, "GET", "review", conn.token)).body);
+		assert.deepEqual(review.notes, [pending, added.note, replied.note]);
+		const after = JSON.parse((await execute({ action: "list" })).content[0].text);
+		assert.deepEqual(after.notes.map((note: { id: string }) => note.id), [added.noteId, replied.noteId]);
+		await assert.rejects(execute({ action: "add", itemId: "u1", line: 1, expectedText: "stale", text: "late" }), /source line changed/i);
+		t.setBranch([msg("u1", "user", "explain the result")]);
+		assert.deepEqual(JSON.parse((await call(conn.port, conn.sessionId, "GET", "review", conn.token)).body).notes, [pending]);
+		assert.deepEqual(JSON.parse((await execute({ action: "list" })).content[0].text).notes, []);
+		await assert.rejects(execute({ action: "reply", noteId: added.noteId, text: "late" }), /anchored source text changed/i);
+		await t.shutdown();
+		assert.equal(t.activeTools().includes("annotate_review"), false);
+	});
+
+
 	async function reviewSession(root: string, options: Parameters<typeof setup>[0] = {}) {
 		const t = await setup({ ...options, annotationDir: join(root, "annotation") });
 		await t.launch();
@@ -322,6 +396,108 @@ describe("native review protocol", () => {
 		const request = (body?: unknown) => call(conn.port, conn.sessionId, body === undefined ? "GET" : "POST", "review", conn.token, body);
 		return { t, conn, request, staged: join(dirname(conn.file), "notes.json.tmp") };
 	}
+
+	it("removes the Main annotation tool when another source replaces the review server", async () => {
+		const original = await reviewSession(tempRoot("native-annotation-old-owner-"));
+		const replacement = await reviewSession(tempRoot("native-annotation-new-owner-"), { sessionId: "session-b" });
+		assert.deepEqual(original.t.activeTools(), ["read", "bash", "edit", "write"]);
+		assert.deepEqual(replacement.t.activeTools(), ["read", "bash", "edit", "write", "annotate_review"]);
+	});
+
+	it("starts a thread after its source reopens a replaced server", async () => {
+		const { t } = await reviewSession(tempRoot("native-annotation-reopen-"));
+		await reviewSession(tempRoot("native-annotation-replacement-"), { sessionId: "session-b" });
+		await t.launch();
+		const conn = t.connection();
+		const createId = randomUUID();
+		const response = await call(conn.port, conn.sessionId, "POST", "review", conn.token, { action: "start", createId, text: "question" });
+		assert.equal(response.status, 200, response.body);
+		assert.equal(JSON.parse(response.body).noteId, createId);
+		const file = join(dirname(conn.file), `${createId}.jsonl`);
+		for (let i = 0; i < 100 && !existsSync(file); i++) await delay(10);
+		assert.ok(existsSync(file), "reopened source did not publish its child session");
+	});
+
+	it("bounds model results while keeping full long-line anchors in Herdr", async () => {
+		const huge = `${"minified".repeat(20000)} original tail`;
+		const prefix = "earlier line\r\n".repeat(50000);
+		const branch = (text: string) => [msg("a1", "assistant", `${prefix}${text}\r\nlast line\n`)];
+		const { t, request } = await reviewSession(tempRoot("native-annotation-long-line-"), { branch: branch(huge) });
+		const tool = t.tools.get("annotate_review");
+		const execute = async (params: Record<string, unknown>) => {
+			const result = await tool.execute("call", params, undefined, undefined, t.ctx);
+			assert.ok(result.content[0].text.length < 5000);
+			assert.ok(JSON.stringify(result.details).length < 5000);
+			return JSON.parse(result.content[0].text);
+		};
+		const list = await execute({ action: "list" });
+		assert.equal(list.items[0].lines, 50002);
+		assert.deepEqual(list.items[0].preview, [{ line: 1, text: "earlier line" }, { line: 2, text: "earlier line" }]);
+		const inspect = { action: "inspect", itemId: "a1", offset: 50001, limit: 1 };
+		const page = await execute(inspect);
+		assert.equal(page.item.lines, 50002);
+		assert.equal(page.truncated, true);
+		const [line] = page.lines;
+		assert.equal(page.lines.length, 1);
+		assert.equal(line.line, 50001);
+		assert.ok(huge.startsWith(line.text.replace(/…$/, "")));
+		assert.equal(line.lineVersion, createHash("sha256").update(huge).digest("hex"));
+		assert.deepEqual((await execute({ ...inspect, offset: 50002 })).lines, [{ line: 50002, text: "last line" }]);
+		const noteText = "n".repeat(4000);
+		const add = { action: "add", itemId: "a1", line: 50001, text: noteText };
+		await assert.rejects(execute(add), /expectedText or lineVersion.*required/i);
+		await assert.rejects(execute({ ...add, expectedText: line.text }), /inspect the item again/i);
+		t.setBranch(branch(`${huge} updated`));
+		await assert.rejects(execute({ ...add, lineVersion: line.lineVersion }), /inspect the item again/i);
+		t.setBranch(branch(huge));
+		const verified = { ...add, lineVersion: line.lineVersion };
+		await assert.rejects(execute({ ...verified, text: `${noteText}x` }), /4000 characters/i);
+		const added = await execute(verified);
+		await assert.rejects(execute({ action: "reply", noteId: added.noteId, text: `${noteText}x` }), /4000 characters/i);
+		const replied = await execute({ action: "reply", noteId: added.noteId, text: "reply" });
+		assert.equal(replied.note.replyTo, added.noteId);
+		const last = await execute({ ...add, line: 50002, expectedText: "last line", text: "last note" });
+		const earlier = await execute({ ...add, line: 50000, expectedText: "earlier line", text: "earlier note" });
+		const listed = await execute({ action: "list" });
+		assert.deepEqual(listed.notes.map((note: { id: string; anchor: { line: number } }) => [note.id, note.anchor.line]), [
+			[added.noteId, 50001], [replied.noteId, 50001], [last.noteId, 50002], [earlier.noteId, 50000],
+		]);
+		const review = JSON.parse((await request()).body);
+		const start = "earlier line\n".length * 50000;
+		const anchor = { itemId: "a1", start, end: start + huge.length, quote: huge };
+		const lastStart = anchor.end + 1;
+		assert.deepEqual(review.notes.map((note: { anchor: unknown }) => note.anchor), [
+			anchor,
+			anchor,
+			{ itemId: "a1", start: lastStart, end: lastStart + "last line".length, quote: "last line" },
+			{ itemId: "a1", start: start - "earlier line\n".length, end: start - 1, quote: "earlier line" },
+		]);
+		assert.equal(review.notes[0].text, noteText);
+	});
+
+	it("pages independently to older Main transcript items and notes", async () => {
+		const root = tempRoot("native-annotation-agent-pages-");
+		const branch = Array.from({ length: 41 }, (_, i) => msg(`u${i + 1}`, "user", `source line ${i + 1}`));
+		const { t } = await reviewSession(root, { branch });
+		const tool = t.tools.get("annotate_review");
+		const execute = async (params: Record<string, unknown>) =>
+			JSON.parse((await tool.execute("call", params, undefined, undefined, t.ctx)).content[0].text);
+		const noteIds = [];
+		for (const { id, message } of branch) {
+			const { noteId } = await execute({ action: "add", itemId: id, line: 1, expectedText: message.content, text: `note on ${id}` });
+			noteIds.push(noteId);
+		}
+
+		const latest = await execute({ action: "list" });
+		assert.deepEqual([latest.offset, latest.noteOffset, latest.totalItems, latest.totalNotes], [2, 2, 41, 41]);
+		assert.deepEqual(latest.items.map((item: { id: string }) => item.id), branch.slice(1).map((item) => item.id));
+		assert.deepEqual(latest.notes.map((note: { id: string }) => note.id), noteIds.slice(1));
+
+		const olderItems = await execute({ action: "list", offset: 1 });
+		assert.deepEqual([olderItems.offset, olderItems.noteOffset, olderItems.items[0].id, olderItems.notes[0].id], [1, 2, "u1", noteIds[1]]);
+		const olderNotes = await execute({ action: "list", noteOffset: 1 });
+		assert.deepEqual([olderNotes.offset, olderNotes.noteOffset, olderNotes.items[0].id, olderNotes.notes[0].id], [2, 1, "u2", noteIds[0]]);
+	});
 
 	it("batches one source message, waits for its user event, and replays its receipt after reopening", async () => {
 		const root = tempRoot("native-annotation-send-");
@@ -553,6 +729,23 @@ describe("native review protocol", () => {
 		});
 	}
 
+	it("rejects acting on a draft that changed after another view selected it", async () => {
+		const { t, request } = await reviewSession(tempRoot("annotation-stale-draft-"));
+		const anchor = { itemId: "u1", start: 0, end: 7, quote: "explain" };
+		const { noteId, notes: [observed] } = JSON.parse((await request({ action: "save", anchor, text: "shown draft" })).body);
+		const changed = await request({ action: "save", noteId, anchor, expectedText: "shown draft", text: "changed draft" });
+		assert.equal(changed.status, 200);
+		const actions = [
+			{ action: "start", noteId, destination: "original", expectedVersion: observed.version },
+			{ action: "delete", noteId, expectedVersion: observed.version },
+			{ action: "deliver", noteIds: [noteId], noteVersions: [observed.version] },
+		];
+		for (const action of actions) assert.equal((await request(action)).status, 409);
+		assert.deepEqual(t.userMessages, []);
+		assert.equal(t.editor(), "");
+		assert.deepEqual(JSON.parse((await request()).body).notes, JSON.parse(changed.body).notes);
+	});
+
 	it("checks a persisted legacy send by ID without dispatching", async () => {
 		const root = tempRoot("native-annotation-legacy-send-");
 		const first = await reviewSession(root);
@@ -762,46 +955,32 @@ describe("native live updates", () => {
 });
 
 describe("native handoff", () => {
-	function handoffExec(connections: Map<string, string>) {
-		return async (_command: string, args: string[]) => {
-			if (args[0] === "ls") return { code: 0, stdout: '{"spaces":[]}', stderr: "", killed: false };
-			const props = JSON.parse(args[2]!).props as TabProps;
-			connections.set(props.sessionId, props.connectionFile);
-			return { code: 0, stdout: JSON.stringify({ tab: props.sessionId }), stderr: "", killed: false };
-		};
-	}
-
-	async function connect(source: Awaited<ReturnType<typeof setup>>, id: string, connections: Map<string, string>): Promise<Connection> {
+	async function connect(source: Awaited<ReturnType<typeof setup>>, id: string): Promise<Connection> {
 		await source.launch();
-		const file = connections.get(id);
-		assert.ok(file, `no connection for ${id}`);
-		return { ...JSON.parse(readFileSync(file, "utf8")), file };
+		return source.connection(id);
 	}
 
 	it("keeps native review data and capabilities bound to the original source", async () => {
 		const root = tempRoot("annotation-handoff-");
 		const annotationDir = join(root, "annotation");
-		const connections = new Map<string, string>();
-		const exec = handoffExec(connections);
 		let original: Awaited<ReturnType<typeof setup>>;
 		let replacement: Awaited<ReturnType<typeof setup>>;
 		original = await setup({
 			annotationDir,
-			exec,
 			newSession: async () => {
 				await original.shutdown();
 				original.makeStale();
-				replacement = await setup({ annotationDir, exec, sessionId: "session-b" });
+				replacement = await setup({ annotationDir, sessionId: "session-b" });
 				await replacement.emit("session_start");
 				return { cancelled: false };
 			},
 		});
-		const old = await connect(original, "session-a", connections);
+		const old = await connect(original, "session-a");
 		assert.equal((await call(old.port, old.sessionId, "POST", "review", old.token, { action: "save", anchor: { itemId: "u1", start: 0, end: 7, quote: "explain" }, text: "keep this in A" })).status, 200);
 		await newSessionWithAnnotation(original.ctx as never);
-		const next = await connect(replacement!, "session-b", connections);
+		const next = await connect(replacement!, "session-b");
 		assert.equal(next.port, old.port);
-		assert.notEqual(connections.get("session-a"), connections.get("session-b"));
+		assert.notEqual(old.file, next.file);
 		assert.equal((await call(next.port, next.sessionId, "GET", "review", old.token)).status, 403);
 		const review = await call(next.port, next.sessionId, "GET", "review", next.token);
 		assert.equal(review.status, 200);
@@ -889,7 +1068,7 @@ describe("native handoff", () => {
 	it("does not launch a tab when shutdown aborts an in-flight command", async () => {
 		let releaseSource!: () => Promise<void>;
 		const started = deferred<void>();
-		const opened: TabProps[] = [];
+		const opened: TerminalTab[] = [];
 		const t = await setup({
 			exec: async (_command: string, args: string[], options: { signal?: AbortSignal }) => {
 				if (args[0] === "ls") {
@@ -898,7 +1077,7 @@ describe("native handoff", () => {
 					options?.signal?.throwIfAborted();
 					return { code: 0, stdout: '{"spaces":[]}', stderr: "", killed: false };
 				}
-				opened.push(JSON.parse(args[2]!).props as TabProps);
+				opened.push(JSON.parse(args[2]!) as TerminalTab);
 				return { code: 0, stdout: '{"tab":"tab-1"}', stderr: "", killed: false };
 			},
 			newSession: async () => {

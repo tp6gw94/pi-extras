@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -31,7 +32,8 @@ test("Pi awaits source shutdown before handing the annotation server to a replac
 			extensionFactories: [(pi) => {
 				annotation({ ...pi, exec: async (_command, args) => {
 					if (args[0] === "ls") return { code: 0, stdout: '{"spaces":[]}', stderr: "", killed: false };
-					const { connectionFile } = JSON.parse(args[2]!).props;
+					const digest = createHash("sha256").update(sessionManager.getSessionId()).digest("hex");
+					const connectionFile = join(root, "annotation", "herdr", digest, "connection.json");
 					connections.push(JSON.parse(readFileSync(connectionFile, "utf8")));
 					return { code: 0, stdout: '{"tab":"fixture"}', stderr: "", killed: false };
 				} }, { annotationDir: join(root, "annotation"), env: {} });

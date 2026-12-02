@@ -67,10 +67,17 @@ describe("package layout", () => {
 		assert.equal(pkg.workspaces, undefined);
 	});
 
-	it("ships only the explicit Herdr annotation installer as a binary", () => {
+	it("ships the standalone annotation app and keeps the legacy Herdr installer as a binary", () => {
+		const app = "./extensions/annotation/bin/pi-annotate.mjs";
 		const installer = "./extensions/annotation/bin/install-herdr-annotation.mjs";
-		assert.deepEqual(pkg.bin, { "pi-extras-install-herdr-annotation": installer });
+		assert.deepEqual(pkg.bin, { "pi-annotate": app, "pi-extras-install-herdr-annotation": installer });
+		assert.ok(existsSync(join(root, app)));
 		assert.ok(existsSync(join(root, installer)));
+		const lock = JSON.parse(read("package-lock.json"));
+		assert.deepEqual(lock.packages[""].bin, {
+			"pi-annotate": "extensions/annotation/bin/pi-annotate.mjs",
+			"pi-extras-install-herdr-annotation": "extensions/annotation/bin/install-herdr-annotation.mjs",
+		});
 	});
 
 	it("states the Node.js version in engines instead of installing a node binary package", () => {

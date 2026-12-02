@@ -5,6 +5,7 @@ import { after, describe, it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { ReviewError } from "../review.ts";
 import {
+	AGENT_TOKEN_HEADER,
 	type AnnotateServer,
 	type CloseReason,
 	DEFAULT_PORT,
@@ -302,6 +303,42 @@ describe("review capability", () => {
 		const stale = await start({ isCurrent: () => current });
 		current = false;
 		assert.throws(() => stale.server.enableReview(SID, () => null), SessionSwitchedError);
+	});
+});
+
+describe("agent capability", () => {
+	it("uses a separate token and rejects a revoked capability after the body arrives", async () => {
+		const { server, reviewToken } = await start({ review: true });
+		let calls = 0;
+		const token = server.enableAgent(SID, (body) => {
+			calls++;
+			return { ok: true, body };
+		});
+		const path = `/${SID}/api/agent`;
+		const post = (body: string, agentToken = token) => request(server.port, {
+			method: "POST",
+			path,
+			headers: { "content-type": "application/json", [AGENT_TOKEN_HEADER]: agentToken },
+			body,
+		});
+		assert.deepEqual(JSON.parse((await post('{"action":"list"}')).body), { ok: true, body: { action: "list" } });
+		assert.equal((await post('{"action":"list"}', "wrong")).status, 403);
+		assert.equal((await post('{"action":"list"}', reviewToken)).status, 403);
+		const interrupted = new Promise<Reply>((resolve, reject) => {
+			const req = httpRequest({ host: "127.0.0.1", port: server.port, method: "POST", path, headers: { "content-type": "application/json", [AGENT_TOKEN_HEADER]: token } }, (res) => {
+				const chunks: Buffer[] = [];
+				res.on("data", (chunk: Buffer) => chunks.push(chunk));
+				res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") }));
+			});
+			req.on("error", reject);
+			req.write('{"action":');
+			setTimeout(() => {
+				server.disableAgent(token);
+				req.end('"list"}');
+			}, 20);
+		});
+		assert.equal((await interrupted).status, 403);
+		assert.equal(calls, 1);
 	});
 });
 
