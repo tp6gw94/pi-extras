@@ -6,7 +6,7 @@ Annotate a live Pi conversation in a terminal app. You read the transcript, add 
 
 ## Install
 
-Use Node.js 22.13 or later. To use `/annotate-herdr`, install Herdr Desktop.
+Use Node.js 22.19 or later. To use `/annotate-herdr`, install Herdr Desktop.
 
 Install `pi-extras` in Pi with `pi install git:github.com/tp6gw94/pi-extras` if it is not already installed.
 

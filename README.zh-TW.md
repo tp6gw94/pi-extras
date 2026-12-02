@@ -108,4 +108,4 @@ npm run typecheck
 - `npm run typecheck` 用 `tsconfig.json` 檢查 `ux` 與 `hooks`，用 `tsconfig.extensions.json` 檢查其他 extension。
 - `scripts/acceptance.sh` 會從 git 把 pi-extras 安裝到一個暫時的 home 目錄，檢查 pi 在三種情況下載入了什麼：全部載入、用設定檔篩選，以及用 `pi config` 關掉之後。
 
-pi 會提供 `@earendil-works/pi-coding-agent`、`@earendil-works/pi-tui` 與 `typebox` 給 extension，因此它們列為 peer dependency。coding-agent 的最低版本為 1.3.0，因為自動交接依賴該版本的 custom message 啟動生命週期。套件唯一的執行期依賴是 `rpc-subagents` 排程使用的 `croner`，版本已鎖定。
+pi 會提供 `@earendil-works/pi-coding-agent`、`@earendil-works/pi-tui` 與 `typebox` 給 extension，因此它們列為 peer dependency。coding-agent 的最低版本為 1.3.0，因為自動交接依賴該版本的 custom message 啟動生命週期。`rpc-subagents` 的排程使用固定版本的 `croner`。獨立 CLI `pi-annotate` 則透過 `pi-annotate-tui` 安裝自己的 `pi-tui`，因此不必在 Pi 裡執行。

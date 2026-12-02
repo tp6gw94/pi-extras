@@ -57,8 +57,8 @@ describe("package layout", () => {
 		}
 	});
 
-	it("requires coding-agent >=1.3.0 with other host packages as * peers and pins croner", () => {
-		assert.deepEqual(pkg.dependencies, { croner: "9.1.0" });
+	it("keeps host packages as peers and installs runtimes for cron and the standalone annotator", () => {
+		assert.deepEqual(pkg.dependencies, { croner: "9.1.0", "pi-annotate-tui": "npm:@earendil-works/pi-tui@^1.3.0" });
 		assert.deepEqual(pkg.peerDependencies, {
 			"@earendil-works/pi-coding-agent": ">=1.3.0",
 			"@earendil-works/pi-tui": "*",
