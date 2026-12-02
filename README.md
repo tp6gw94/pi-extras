@@ -10,7 +10,7 @@ pi-extras requires `@earendil-works/pi-coding-agent` 1.3.0 or later and Node.js 
 
 | Extension | What it does | Docs |
 | --- | --- | --- |
-| `annotation` | Opens the current Pi conversation in a native Herdr tab with `/annotate-herdr`, after you install the bundled mod. | [README](extensions/annotation/README.md) |
+| `annotation` | Annotates the current Pi conversation in a terminal app. `/annotate-herdr` opens it in a Herdr tab, and `pi-annotate` runs it directly. | [README](extensions/annotation/README.md) |
 | `hooks` | Formats each file after the agent writes it and lints changed files before the turn ends, from `.pi/hooks.json`. | [README](extensions/hooks/README.md) |
 | `inline-skills` | Lets you pick a skill with `/` in the middle of a prompt and sends its path along with the prompt. | [README](extensions/inline-skills/README.md) |
 | `quota-resume` | Resumes the current session once at a confirmed subscription quota reset, with persistent waiting and explicit cancellation. | [README](extensions/quota-resume/README.md) |

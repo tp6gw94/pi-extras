@@ -10,7 +10,7 @@ pi-extras 需要 `@earendil-works/pi-coding-agent` 1.3.0 以上與 Node.js 22。
 
 | Extension | 用途 | 文件 |
 | --- | --- | --- |
-| `annotation` | 安裝隨附的 mod 後，用 `/annotate-herdr` 在原生 Herdr 分頁標註目前的 Pi 對話。 | [README](extensions/annotation/README.zh-TW.md) |
+| `annotation` | 在終端機 App 標註目前的 Pi 對話。`/annotate-herdr` 會在 Herdr 分頁開啟，`pi-annotate` 可直接執行。 | [README](extensions/annotation/README.zh-TW.md) |
 | `hooks` | 依 `.pi/hooks.json`，在 agent 寫入檔案後格式化，並在回合結束前 lint 改過的檔案。 | [README](extensions/hooks/README.zh-TW.md) |
 | `inline-skills` | 在 prompt 中間用 `/` 選 skill，送出時附上 skill 的路徑。 | [README](extensions/inline-skills/README.md) |
 | `quota-resume` | 訂閱配額有明確重設時間時，在原 session 自動續跑一次；支援持久化等待與取消。 | [README](extensions/quota-resume/README.zh-TW.md) |

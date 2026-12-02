@@ -1,38 +1,62 @@
-# Herdr annotation
+# Pi annotation
 
-Read and annotate the current Pi conversation in a native Herdr Desktop tab. The Herdr mod ships with `pi-extras`; installing the Pi extension alone does not install the mod or change your Herdr configuration.
+Annotate a live Pi conversation in a terminal app. You read the transcript, add notes, and send them to Pi without leaving your terminal. The app connects to the Pi session that runs in the same working directory, so it reads the conversation as it grows.
+
+`/annotate-herdr` opens the app in a normal Herdr terminal tab. You do not need to install a Herdr mod.
 
 ## Install
 
-You need Herdr Desktop with `herdr-app` on your `PATH` and a Node.js runtime with `node:sqlite` (Node 22.13 or newer).
+Use Node.js 22.13 or later. To use `/annotate-herdr`, install Herdr Desktop.
 
-Install `pi-extras` in Pi with `pi install git:github.com/tp6gw94/pi-extras` if it is not already installed. From the `pi-extras` checkout, install the bundled mod:
+Install `pi-extras` in Pi with `pi install git:github.com/tp6gw94/pi-extras` if it is not already installed.
+
+An npm install of `pi-extras` puts `pi-annotate` on your `PATH`.
+
+In a Git checkout, install the package dependencies once, then run the app from the checkout:
 
 ```sh
-node extensions/annotation/bin/install-herdr-annotation.mjs
+npm install
+node extensions/annotation/bin/pi-annotate.mjs
 ```
 
-When installed as an npm package, the same installer is exposed as `pi-extras-install-herdr-annotation`.
+## Start the app
 
-The installer copies the mod to `$HERDR_APP_HOME/mods/pi-annotate/`, or to `~/.config/herdr-app/mods/pi-annotate/` if `HERDR_APP_HOME` is unset. It refuses to overwrite an existing file or directory. To replace a manually installed copy, back it up outside Herdr's `mods/` directory and run the installer again. The installer does not edit your layout or delete drafts or comments.
+Run `pi-annotate` in a terminal. The app annotates the live Pi session whose working directory is the directory you started it in. Pass `--cwd <dir>` to annotate a Pi session in another directory, and `--annotation-dir <dir>` to use a different registry directory.
 
-## Use
+The app scans for live Pi sessions in that exact directory. It does not look in parent or child directories. If one session is live, the app connects to it. If several are live, the app shows a picker.
 
-In a local Pi session in Herdr Desktop, run `/annotate-herdr`. Run the command again to return to the existing annotation tab. The tab follows the source session, not whichever Pi session happens to have focus. If it stays disconnected after restarting Pi, run `/annotate-herdr` in the source session and choose **Reconnect** in Herdr.
+If no session appears, the app says so. Start Pi in that directory, or run `/reload` in the Pi session that was already running, then search again. Pi publishes a session to the app when the annotation extension loads.
 
-Click or focus the transcript and use `hjkl` to move, `Ctrl+D` and `Ctrl+U` to move half a page, and `gg` or `G` to jump to the start or end. Press `v` to select within a message, `c` to open a comment, and `Esc` to clear the selection. You can also drag to select rendered text and choose **Add comment**.
+### Open the app in Herdr
 
-Use the right sidebar to choose where the message goes:
+Run `/annotate-herdr` in a local Pi session in Herdr Desktop. The command opens a Herdr terminal tab that runs the app with the source session's working directory. Run the command again to return to the existing terminal tab. The Pi you select in the app stays selected when you move focus to another pane.
 
-- **Main Pi** sends the free-text draft and this branch's pending comments as one message to the original session. It leaves the Pi editor untouched. If Pi is busy or the send cannot be confirmed, the drafts stay available.
-- **Background threads** are separate, read-only Pi conversations. Start a thread from a comment or from free text. A reply continues that thread's own session. **Add to main Pi drafts** copies the original note and completed exchanges to a new pending draft, without changing the thread.
+To open the tab yourself, use the Herdr CLI. The binary path must be absolute:
 
-`Enter` saves without sending and `Shift+Enter` inserts a newline. On macOS, `Cmd+Enter` sends to main Pi and `Cmd+Shift+Enter` starts or replies to a background thread. Use `Ctrl` instead of `Cmd` on other platforms.
+```sh
+herdr-app do tab.new --name "Pi Annotation" --folder "$PWD" --argv '["/absolute/path/to/pi-annotate"]'
+```
 
-If a send is unconfirmed, use **Check previous send**. While the source can still deliver it, you can confirm it was sent if you see it, but you cannot mark it as not sent. **Check pending start** retries the original background start without replacing your newer draft.
+## Annotate the conversation
 
-Tool output starts collapsed and can be expanded without hiding any conversation messages.
+Use `,` and `.` to jump to the previous and next message. Press `c` to write a note on the selected line, `Enter` to save the draft, and `s` to choose where to send it. Select an existing thread and press `r` to reply. Press `?` for other keys.
 
-## Upgrade from the legacy annotation views
+The transcript starts with the current conversation. Long and wrapped lines keep their original text.
 
-The browser view, terminal attachment CLI, and fullscreen Pi annotation mode are no longer shipped. Use `/annotate-herdr` instead of `/annotate` or `/annotation-mode`. The Herdr review continues to use its existing per-session data paths.
+## Send notes to Pi
+
+The first send in each annotation thread asks where the note goes.
+
+- **Original** sends the note to the Pi session you are reading.
+- **New session** starts a clean Pi session with the note and any quoted text. It does not copy the source conversation.
+- **Fork session** starts a child Pi session with the current branch and the note.
+
+Replies go to the same Pi session and appear in the same thread, even after you reopen the app. A different thread can use a different destination.
+
+## Notes from the legacy Herdr mod
+
+Notes that the old Herdr mod saved stay in their existing per-session data paths. The app reads them.
+
+Drafts that exist only in the mod's local storage do not move to the TUI.
+
+The package keeps the old mod and installer for rollback. The new `/annotate-herdr` command does not launch the mod or change your Herdr configuration.

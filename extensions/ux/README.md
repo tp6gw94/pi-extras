@@ -4,7 +4,7 @@
 
 pi-ux is a [pi](https://github.com/earendil-works/pi) extension that pins your last prompt. It shows the last prompt you sent on one line above the editor, so it stays in view while a long reply scrolls past. A shortcut expands it to the full text and collapses it again.
 
-pi-ux used to quote the clipboard into the editor. Quoting moved to the [annotation](../annotation/README.md) extension: install the bundled Herdr mod, run `/annotate-herdr`, and add quotes from the Herdr tab to the original Pi input.
+pi-ux used to quote the clipboard into the editor. Quoting moved to the [annotation](../annotation/README.md) extension: run `/annotate-herdr` in a Herdr tab, or `pi-annotate` in a terminal, and send notes from the app to the original Pi session.
 
 pi-ux is tested with `@earendil-works/pi-coding-agent` 1.0.4 on Node.js 22 in both the fullscreen and the regular terminal mode. It needs no config file.
 

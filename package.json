@@ -4,6 +4,7 @@
   "description": "A collection of extensions for the pi coding agent.",
   "type": "module",
   "bin": {
+    "pi-annotate": "./extensions/annotation/bin/pi-annotate.mjs",
     "pi-extras-install-herdr-annotation": "./extensions/annotation/bin/install-herdr-annotation.mjs"
   },
   "keywords": [
