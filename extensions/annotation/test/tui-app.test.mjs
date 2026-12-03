@@ -160,9 +160,12 @@ test("reply has no destination picker and shows Pi activity", async () => {
 	app.dispose();
 });
 
-test("selecting a thread brings its card into view and scrolls through its exchange", async () => {
+test("notes navigation scrolls one rendered row or selects another thread at its start", async (t) => {
 	const fixture = makeFixture({
-		items: [{ id: "i1", kind: "user", label: "You", text: Array.from({ length: 30 }, (_, index) => `transcript ${index}`).join("\n") }],
+		items: [
+			{ id: "i1", kind: "user", label: "You", text: Array.from({ length: 30 }, (_, index) => `transcript ${index}`).join("\n") },
+			{ id: "i2", kind: "assistant", label: "Assistant", text: "next message" },
+		],
 		notes: [
 			{ id: "one", status: "thread", text: "First thread", turns: [{ id: "t1", text: "First thread", status: "completed", reply: "First answer\n".repeat(20) }] },
 			{ id: "two", status: "thread", text: "Second thread", destination: "new", turns: [
@@ -173,30 +176,51 @@ test("selecting a thread brings its card into view and scrolls through its excha
 	});
 	fixture.tui.terminal.rows = 16;
 	const app = appFor(fixture);
+	t.after(() => app.dispose());
 	await app.mount();
-	app.handleInput("\t");
-	app.handleInput("j");
-	const initial = app.render(100).join("\n");
-	assert.match(initial, /Second thread/);
-	for (const key of ["d", "\x04"]) {
-		app.handleInput(key);
-		assert.equal(app.render(100).join("\n"), initial);
-	}
-	app.handleInput("\x1b[6~");
-	const down = app.render(100).join("\n");
-	assert.match(down, /A long answer/);
-	assert.doesNotMatch(down, /Second thread/);
-	assert.match(down, /›[^\n]*transcript 0\b/);
-	app.handleInput("\x1b[5~");
-	assert.equal(app.render(100).join("\n"), initial);
-	for (let page = 0; page < 10; page++) {
-		app.handleInput("\x1b[6~");
-		app.render(100);
-	}
-	const end = app.render(100).join("\n");
-	assert.match(end, /Question after the long answer/);
-	assert.match(end, /Answer to the follow-up/);
-	app.dispose();
+	const body = () => app.render(100).slice(2, -2).map(stripVTControlCharacters);
+	const transcript = body().map((line) => line.slice(0, 60));
+	const notes = (...keys) => {
+		for (const key of keys) app.handleInput(key);
+		const rows = body();
+		assert.deepEqual(rows.map((line) => line.slice(0, 60)), transcript);
+		return rows.map((line) => line.slice(61).trimEnd());
+	};
+	const first = notes("\t");
+	assert.match(first[0], /▌ Your note .* one$/);
+	assert.match(first[1], /First thread/);
+	const down = notes("j");
+	assert.match(down[0], /First thread/, "j should show the next rendered row of the first thread");
+	assert.deepEqual(down.slice(0, -1), first.slice(1));
+	const arrowDown = notes("\x1b[B");
+	assert.deepEqual(arrowDown.slice(0, -1), down.slice(1));
+	assert.deepEqual(notes("k"), down);
+	assert.deepEqual(notes("\x1b[A"), first);
+	assert.deepEqual(notes("k"), first);
+	const topReversal = notes("k", "j");
+
+	const second = notes("j", ".");
+	assert.match(second[0], /▌ Your note .* two$/);
+	assert.match(second[1], /Second thread/);
+	for (const key of ["d", "\x04"]) assert.deepEqual(notes(key), second);
+	const page = notes("\x1b[6~");
+	assert.equal(page[0], second.at(-1));
+	assert.match(page[0], /A long answer/);
+	assert.doesNotMatch(page.join("\n"), /Second thread/);
+	assert.deepEqual(notes("\x1b[5~"), second);
+	assert.doesNotMatch(second.join("\n"), /Answer to the follow-up/);
+	let end;
+	for (let row = 0; row < 30; row++) end = notes("j");
+	assert.match(end.join("\n"), /Question after the long answer/);
+	assert.match(end.join("\n"), /Answer to the follow-up/);
+	assert.deepEqual(notes("\x1b[B"), end);
+	const beforeEnd = notes("k");
+	assert.deepEqual(beforeEnd.slice(1), end.slice(0, -1));
+	assert.deepEqual(notes("j"), end);
+	const bottomReversal = notes("j", "k");
+	assert.deepEqual({ top: topReversal, bottom: bottomReversal }, { top: down, bottom: beforeEnd });
+	assert.deepEqual(notes("j", ","), first);
+	assert.deepEqual(notes("."), second);
 });
 
 test("narrow and wide renders fit, keep Chinese text, and strip terminal controls", async () => {
@@ -504,7 +528,10 @@ test("width changes keep the reading position in the top wrapped line", async (t
 test("notes focus keeps d for deleting a pending note", async (t) => {
 	const anchor = { itemId: "i1", start: 0, end: 5, quote: "hello", sourceText: "hello" };
 	const fixture = makeFixture({
-		items: [{ id: "i1", kind: "user", label: "You", text: "hello" }],
+		items: [
+			{ id: "i1", kind: "user", label: "You", text: "hello\nsecond line" },
+			{ id: "i2", kind: "assistant", label: "Assistant", text: "next message" },
+		],
 		notes: [{ id: "note-1", status: "pending", anchor, text: "pending note", version: "v1" }],
 	});
 	const app = appFor(fixture);
@@ -518,6 +545,10 @@ test("notes focus keeps d for deleting a pending note", async (t) => {
 	const rendered = app.render(100).join("\n");
 	assert.match(rendered, /Pending note deleted/);
 	assert.match(rendered, /No notes yet/);
+	for (const key of ["j", "k", "\x1b[B", "\x1b[A", ".", ",", "\x1b[6~", "\x1b[5~"]) {
+		app.handleInput(key);
+		assert.equal(app.render(100).join("\n"), rendered, `${JSON.stringify(key)} should do nothing with no notes`);
+	}
 });
 
 test("editing a legacy note without an anchor keeps it null", async () => {

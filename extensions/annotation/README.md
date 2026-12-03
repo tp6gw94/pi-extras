@@ -39,9 +39,11 @@ herdr-app do tab.new --name "Pi Annotation" --folder "$PWD" --argv '["/absolute/
 
 ## Annotate the conversation
 
-Use `,` and `.` to jump to the previous and next message. Press `c` to write a note on the selected line, `Enter` to save the draft, and `s` to choose where to send it. Select an existing thread and press `r` to reply. Press `?` for other keys.
+In the transcript pane, use `,` and `.` to jump to the previous and next message. Press `c` to write a note on the selected line, `Enter` to save the draft, and `s` to choose where to send it. Select an existing thread and press `r` to reply. Press `?` for other keys.
 
 The transcript starts with the current conversation. Long lines wrap at the pane width; `d` and `u` scroll half a page.
+
+Press `Tab` to focus the notes pane. Use `j` or Down and `k` or Up to scroll one rendered row at a time within the selected note. Use `PgUp` and `PgDn` to scroll by page. Use `,` and `.` to jump to the start of the previous and next note.
 
 ## Send notes to Pi
 
