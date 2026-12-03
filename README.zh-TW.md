@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-pi-extras 是一個 [pi](https://github.com/earendil-works/pi) 套件，裡面有九個 extension。安裝一次，pi 就會載入其中每個 extension。你可以在 pi 的設定裡關掉個別的 extension。
+pi-extras 是一個 [pi](https://github.com/earendil-works/pi) 套件，裡面有十個 extension。安裝一次，pi 就會載入其中每個 extension。你可以在 pi 的設定裡關掉個別的 extension。
 
 pi-extras 需要 `@earendil-works/pi-coding-agent` 1.3.0 以上與 Node.js 22。
 
@@ -12,6 +12,7 @@ pi-extras 需要 `@earendil-works/pi-coding-agent` 1.3.0 以上與 Node.js 22。
 | --- | --- | --- |
 | `annotation` | 在終端機 App 標註目前的 Pi 對話。`/annotate-herdr` 會在 Herdr 分頁開啟，`pi-annotate` 可直接執行。 | [README](extensions/annotation/README.zh-TW.md) |
 | `hooks` | 依 `.pi/hooks.json`，在 agent 寫入檔案後格式化，並在回合結束前 lint 改過的檔案。 | [README](extensions/hooks/README.zh-TW.md) |
+| `hunk-herdr` | 在 Herdr 新分頁開啟這個 Pi 的工作目錄差異。在 Hunk 按 Ctrl+Enter 可把審閱註記送給啟動它的 Pi，或送給背景 Pi 執行緒。 | [README](extensions/hunk-herdr/README.zh-TW.md) |
 | `inline-skills` | 在 prompt 中間用 `/` 選 skill，送出時附上 skill 的路徑。 | [README](extensions/inline-skills/README.md) |
 | `quota-resume` | 訂閱配額有明確重設時間時，在原 session 自動續跑一次；支援持久化等待與取消。 | [README](extensions/quota-resume/README.zh-TW.md) |
 | `ralph` | 用 `/ralph` 對同一個任務跑有上限的多輪全新 pi session，用 `/ralph-stop` 停止。 | |
@@ -36,11 +37,11 @@ pi install git:github.com/tp6gw94/pi-extras
 pi install --local git:github.com/tp6gw94/pi-extras
 ```
 
-pi 啟動時，會在 `[Extensions]` 底下列出九個 extension：
+pi 啟動時，會在 `[Extensions]` 底下列出十個 extension：
 
 ```text
 [Extensions]
-  tp6gw94/pi-extras:annotation, tp6gw94/pi-extras:hooks, tp6gw94/pi-extras:inline-skills, tp6gw94/pi-extras:quota-resume, tp6gw94/pi-extras:ralph, tp6gw94/pi-extras:resume-handoff,
+  tp6gw94/pi-extras:annotation, tp6gw94/pi-extras:hooks, tp6gw94/pi-extras:hunk-herdr, tp6gw94/pi-extras:inline-skills, tp6gw94/pi-extras:quota-resume, tp6gw94/pi-extras:ralph, tp6gw94/pi-extras:resume-handoff,
 tp6gw94/pi-extras:rpc-subagents, tp6gw94/pi-extras:skill-name-normalizer, tp6gw94/pi-extras:ux
 ```
 

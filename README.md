@@ -2,7 +2,7 @@
 
 [繁體中文](README.zh-TW.md)
 
-pi-extras is one [pi](https://github.com/earendil-works/pi) package with nine extensions. You install it once, and pi loads every extension in it. You can turn single extensions off in pi's settings.
+pi-extras is one [pi](https://github.com/earendil-works/pi) package with ten extensions. You install it once, and pi loads every extension in it. You can turn single extensions off in pi's settings.
 
 pi-extras requires `@earendil-works/pi-coding-agent` 1.3.0 or later and Node.js 22.
 
@@ -11,6 +11,7 @@ pi-extras requires `@earendil-works/pi-coding-agent` 1.3.0 or later and Node.js 
 | Extension | What it does | Docs |
 | --- | --- | --- |
 | `annotation` | Annotates the current Pi conversation in a terminal app. `/annotate-herdr` opens it in a Herdr tab, and `pi-annotate` runs it directly. | [README](extensions/annotation/README.md) |
+| `hunk-herdr` | Opens this Pi's working diff in a new Herdr tab. In Hunk, Ctrl+Enter sends review notes to the launching Pi or to a background Pi thread. | [README](extensions/hunk-herdr/README.md) |
 | `hooks` | Formats each file after the agent writes it and lints changed files before the turn ends, from `.pi/hooks.json`. | [README](extensions/hooks/README.md) |
 | `inline-skills` | Lets you pick a skill with `/` in the middle of a prompt and sends its path along with the prompt. | [README](extensions/inline-skills/README.md) |
 | `quota-resume` | Resumes the current session once at a confirmed subscription quota reset, with persistent waiting and explicit cancellation. | [README](extensions/quota-resume/README.md) |
@@ -36,11 +37,11 @@ To install it for the current project only, add `--local`. pi then writes the pa
 pi install --local git:github.com/tp6gw94/pi-extras
 ```
 
-When pi starts, it lists the nine extensions under `[Extensions]`:
+When pi starts, it lists the ten extensions under `[Extensions]`:
 
 ```text
 [Extensions]
-  tp6gw94/pi-extras:annotation, tp6gw94/pi-extras:hooks, tp6gw94/pi-extras:inline-skills, tp6gw94/pi-extras:quota-resume, tp6gw94/pi-extras:ralph, tp6gw94/pi-extras:resume-handoff,
+  tp6gw94/pi-extras:annotation, tp6gw94/pi-extras:hooks, tp6gw94/pi-extras:hunk-herdr, tp6gw94/pi-extras:inline-skills, tp6gw94/pi-extras:quota-resume, tp6gw94/pi-extras:ralph, tp6gw94/pi-extras:resume-handoff,
 tp6gw94/pi-extras:rpc-subagents, tp6gw94/pi-extras:skill-name-normalizer, tp6gw94/pi-extras:ux
 ```
 
