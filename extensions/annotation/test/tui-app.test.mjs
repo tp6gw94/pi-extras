@@ -46,6 +46,7 @@ function makeFixture({ items, notes = [] }) {
 					: note,
 			);
 		}
+		if (action.action === "delete") state.notes = state.notes.filter((note) => note.id !== action.noteId);
 		return { ok: true, status: 200, json: async () => ({ notes: state.notes }) };
 	};
 	const tui = {
@@ -161,7 +162,7 @@ test("reply has no destination picker and shows Pi activity", async () => {
 
 test("selecting a thread brings its card into view and scrolls through its exchange", async () => {
 	const fixture = makeFixture({
-		items: [{ id: "i1", kind: "user", label: "You", text: "hello" }],
+		items: [{ id: "i1", kind: "user", label: "You", text: Array.from({ length: 30 }, (_, index) => `transcript ${index}`).join("\n") }],
 		notes: [
 			{ id: "one", status: "thread", text: "First thread", turns: [{ id: "t1", text: "First thread", status: "completed", reply: "First answer\n".repeat(20) }] },
 			{ id: "two", status: "thread", text: "Second thread", destination: "new", turns: [
@@ -175,7 +176,19 @@ test("selecting a thread brings its card into view and scrolls through its excha
 	await app.mount();
 	app.handleInput("\t");
 	app.handleInput("j");
-	assert.match(app.render(100).join("\n"), /Second thread/);
+	const initial = app.render(100).join("\n");
+	assert.match(initial, /Second thread/);
+	for (const key of ["d", "\x04"]) {
+		app.handleInput(key);
+		assert.equal(app.render(100).join("\n"), initial);
+	}
+	app.handleInput("\x1b[6~");
+	const down = app.render(100).join("\n");
+	assert.match(down, /A long answer/);
+	assert.doesNotMatch(down, /Second thread/);
+	assert.match(down, /›[^\n]*transcript 0\b/);
+	app.handleInput("\x1b[5~");
+	assert.equal(app.render(100).join("\n"), initial);
 	for (let page = 0; page < 10; page++) {
 		app.handleInput("\x1b[6~");
 		app.render(100);
@@ -332,6 +345,181 @@ test("first j or k keeps a single-line anchor and visual mode is explicit", asyn
 	app.dispose();
 });
 
+test("d and u half-page the transcript viewport without moving the selected raw line", async (t) => {
+	const text = Array.from({ length: 60 }, (_, index) => `line ${index}`).join("\n");
+	const fixture = makeFixture({ items: [{ id: "i1", kind: "user", label: "You", text }] });
+	fixture.tui.terminal.rows = 16;
+	const app = appFor(fixture);
+	t.after(() => app.dispose());
+	await app.mount();
+
+	const topLine = () => app.render(100).map(stripVTControlCharacters).find((line) => /line \d+/.test(line));
+	assert.match(app.render(100).map(stripVTControlCharacters).join("\n"), /^›\s*1 line 0/m);
+	app.handleInput("d");
+	assert.match(topLine(), /^  6 line 5\b/);
+	app.handleInput("\x04");
+	assert.match(topLine(), /^ 12 line 11\b/);
+	const paged = app.render(100).join("\n");
+	for (const key of ["\x1b[5~", "\x1b[6~"]) {
+		app.handleInput(key);
+		assert.equal(app.render(100).join("\n"), paged);
+	}
+	app.handleInput("\x15");
+	assert.match(topLine(), /^  6 line 5\b/);
+	app.handleInput("d");
+	app.handleInput("u");
+	assert.match(topLine(), /^  6 line 5\b/);
+	for (let index = 0; index < 20; index++) app.handleInput("d");
+	assert.match(app.render(100).map(stripVTControlCharacters).join("\n"), /line 59/);
+	for (let index = 0; index < 20; index++) app.handleInput("u");
+	assert.match(topLine(), /^› 1 line 0\b/);
+
+	fixture.tui.terminal.rows = 8;
+	app.render(50);
+	app.handleInput("d");
+	const tiny = app.render(50).map(stripVTControlCharacters).join("\n");
+	assert.match(tiny, /^› 1 line 0$/m);
+	assert.doesNotMatch(tiny, /▸ You/);
+
+	fixture.tui.terminal.rows = 16;
+	app.render(100);
+	app.handleInput("d");
+	assert.doesNotMatch(app.render(100).map(stripVTControlCharacters).join("\n"), /\bline 0\b/);
+	app.handleInput("c");
+	for (const character of "half page note") app.handleInput(character);
+	app.handleInput("\r");
+	await settle();
+	assert.deepEqual(fixture.posts[0].anchor, { itemId: "i1", start: 0, end: "line 0".length, quote: "line 0", sourceText: "line 0" });
+});
+
+test("j and k reveal short lines by scrolling only as far as needed", async (t) => {
+	const text = Array.from({ length: 30 }, (_, index) => `line ${index + 1}`).join("\n");
+	const fixture = makeFixture({ items: [{ id: "i1", kind: "user", label: "You", text }] });
+	fixture.tui.terminal.rows = 16;
+	const app = appFor(fixture);
+	t.after(() => app.dispose());
+	await app.mount();
+
+	const screen = () => app.render(100).map(stripVTControlCharacters);
+	assert.match(screen()[2], /^▸ You/);
+	for (let step = 0; step < 11; step++) {
+		app.handleInput("j");
+		screen();
+	}
+	assert.match(screen()[2], /^  1 line 1\b/);
+	assert.match(screen()[13], /^›12 line 12\b/);
+	app.handleInput("j");
+	assert.match(screen()[2], /^  2 line 2\b/);
+	assert.match(screen()[13], /^›13 line 13\b/);
+	app.handleInput("k");
+	assert.match(screen()[2], /^  2 line 2\b/);
+	assert.match(screen()[12], /^›12 line 12\b/);
+	for (let step = 0; step < 10; step++) app.handleInput("k");
+	assert.match(screen()[2], /^› 2 line 2\b/);
+	app.handleInput("k");
+	assert.match(screen()[2], /^› 1 line 1\b/);
+});
+
+test("layout changes keep a visible transcript selection on screen", async (t) => {
+	const items = [{ id: "i1", kind: "user", label: "You", text: `${"x".repeat(360)}\nselected line` }];
+	const fixture = makeFixture({ items });
+	fixture.tui.terminal.rows = 24;
+	const app = appFor(fixture);
+	t.after(() => app.dispose());
+	await app.mount();
+
+	const screen = (width) => stripVTControlCharacters(app.render(width).join("\n"));
+	app.render(100);
+	app.handleInput("j");
+	assert.match(screen(100), /^› 2 selected line\b/m);
+	assert.match(screen(40), /^› 2 selected line$/m);
+	fixture.tui.terminal.rows = 16;
+	assert.match(screen(40), /^› 2 selected line$/m);
+
+	items[0] = { ...items[0], text: `${"x".repeat(600)}\nupdated selected line` };
+	app.handleInput("\x12");
+	await settle();
+	assert.match(screen(40), /^› 2 updated selected line$/m);
+});
+
+test("half-page scrolling reaches the tail of one wrapped line and keeps its UTF-16 anchor", async (t) => {
+	const prefix = `🙂${"p".repeat(80)}\n`;
+	const long = `開頭🙂${"字".repeat(400)}結尾`;
+	const fixture = makeFixture({ items: [{ id: "i1", kind: "user", label: "You", text: `${prefix}${long}\nnext line` }] });
+	fixture.tui.terminal.rows = 20;
+	const app = appFor(fixture);
+	t.after(() => app.dispose());
+	await app.mount();
+
+	app.render(40);
+	app.handleInput("j");
+	let rendered = app.render(40).map(stripVTControlCharacters);
+	assert.match(rendered.join("\n"), /^›\s*2 開頭🙂/m);
+	assert.doesNotMatch(rendered.join("\n"), /結尾/);
+	for (let page = 0; page < 30 && !rendered.join("\n").includes("結尾"); page++) {
+		app.handleInput("d");
+		rendered = app.render(40).map(stripVTControlCharacters);
+	}
+	assert.match(rendered.join("\n"), /結尾/);
+	assert.doesNotMatch(rendered.filter((line) => /[字開結]/.test(line)).join("\n"), /…/);
+	assert.ok(rendered.every((line) => visibleWidth(line) <= 40));
+
+	app.handleInput("j");
+	const next = app.render(40).map(stripVTControlCharacters);
+	assert.match(next.join("\n"), /^› 3 next line$/m);
+	assert.match(next.join("\n"), /結尾/);
+	app.handleInput("k");
+	const tail = app.render(40);
+	assert.equal(stripVTControlCharacters(tail[2]), next[2]);
+	assert.match(tail.join("\n"), /\x1b\[7m[^\n]*結尾/);
+
+	app.handleInput("v");
+	app.handleInput("c");
+	for (const character of "tail note") app.handleInput(character);
+	app.handleInput("\r");
+	await settle();
+	assert.deepEqual(fixture.posts[0].anchor, { itemId: "i1", start: prefix.length, end: prefix.length + long.length, quote: long, sourceText: long });
+});
+
+test("width changes keep the reading position in the top wrapped line", async (t) => {
+	const text = Array.from({ length: 300 }, (_, index) => `mark${String(index).padStart(3, "0")} 中文\t👩🏽‍💻 **樣式**`).join(" ");
+	const fixture = makeFixture({ items: [{ id: "i1", kind: "user", label: "You", text: `selected above\n${text}` }] });
+	fixture.tui.terminal.rows = 20;
+	const app = appFor(fixture);
+	t.after(() => app.dispose());
+	await app.mount();
+
+	const top = (width) => stripVTControlCharacters(app.render(width)[2]);
+	top(80);
+	for (let page = 0; page < 8; page++) app.handleInput("d");
+	const marker = top(80).trimStart().match(/^mark\d{3}/)[0];
+	for (const width of [45, 37, 40]) assert.match(top(width), new RegExp(`\\b${marker}\\b`), `expected ${marker} at width ${width}`);
+
+	app.handleInput("d");
+	const next = top(40).trimStart().match(/^mark\d{3}/)[0];
+	assert.notEqual(next, marker);
+	assert.match(top(80), new RegExp(`\\b${next}\\b`));
+});
+
+test("notes focus keeps d for deleting a pending note", async (t) => {
+	const anchor = { itemId: "i1", start: 0, end: 5, quote: "hello", sourceText: "hello" };
+	const fixture = makeFixture({
+		items: [{ id: "i1", kind: "user", label: "You", text: "hello" }],
+		notes: [{ id: "note-1", status: "pending", anchor, text: "pending note", version: "v1" }],
+	});
+	const app = appFor(fixture);
+	t.after(() => app.dispose());
+	await app.mount();
+	app.handleInput("\t");
+	assert.match(app.render(100).join("\n"), /pending note/);
+	app.handleInput("d");
+	await settle();
+	assert.deepEqual(fixture.posts[0], { action: "delete", noteId: "note-1", expectedVersion: "v1" });
+	const rendered = app.render(100).join("\n");
+	assert.match(rendered, /Pending note deleted/);
+	assert.match(rendered, /No notes yet/);
+});
+
 test("editing a legacy note without an anchor keeps it null", async () => {
 	const fixture = makeFixture({
 		items: [{ id: "i1", kind: "user", label: "You", text: "hello" }],
@@ -359,30 +547,79 @@ test("header strips terminal controls from the working directory", async () => {
 	app.dispose();
 });
 
-test("o opens the full long transcript line and Esc returns to the transcript", async () => {
-	const tail = "TAIL-MARK";
-	const long = `${"segment ".repeat(40)}${tail}`;
-	const fixture = makeFixture({ items: [{ id: "i1", kind: "user", label: "You", text: `short\n${long}` }] });
+test("transcript rows wrap ANSI and wide text without truncating the tail", async (t) => {
+	const ascii = `ASCII-START **${"b".repeat(80)}** ${"x".repeat(40)} ASCII-TAIL`;
+	const cjk = `中文開始${"很長的中文內容".repeat(6)}中文結尾`;
+	const fixture = makeFixture({ items: [{ id: "i1", kind: "user", label: "You", text: `${ascii}\n${cjk}` }] });
+	fixture.tui.terminal.rows = 30;
 	const app = appFor(fixture);
+	t.after(() => app.dispose());
 	await app.mount();
-	app.handleInput("j");
+
+	const lines = app.render(40);
+	const plain = lines.map(stripVTControlCharacters);
+	const first = plain.findIndex((line) => line.startsWith("› 1 "));
+	const second = plain.findIndex((line) => line.startsWith("  2 "));
+	const cjkEnd = plain.findIndex((line) => line.includes("中文結尾"));
+	assert.ok(first >= 0 && second > first + 1 && cjkEnd > second);
+	for (const [start, end, expected] of [[first, second, ascii], [second, cjkEnd + 1, cjk]]) {
+		const fragments = plain.slice(start, end);
+		assert.ok(fragments.slice(1).every((line) => line.startsWith("    ")));
+		let remaining = expected;
+		for (const [index, line] of fragments.entries()) {
+			const fragment = line.slice(4);
+			if (index > 0 && !remaining.startsWith(fragment)) remaining = remaining.trimStart();
+			assert.ok(remaining.startsWith(fragment), `Expected ${JSON.stringify(fragment)} at the start of ${JSON.stringify(remaining)}`);
+			remaining = remaining.slice(fragment.length);
+		}
+		assert.equal(remaining, "");
+	}
+	for (let index = first; index < second; index++) {
+		const run = plain[index].match(/b+/)?.[0];
+		if (run) assert.match(lines[index], new RegExp(`\\x1b\\[7m(?:(?!\\x1b\\[0m).)*\\x1b\\[1m${run}(?!b)`));
+	}
+	const closing = plain.findIndex((line) => line.endsWith("**"));
+	assert.match(lines[closing], /\x1b\[7m(?:(?!\x1b\[0m).)*\*\*(?:\x1b\[[\d;]*m)*$/);
+	assert.match(lines[second - 1], /\x1b\[7m(?:(?!\x1b\[0m).)*ASCII-TAIL/);
+	assert.ok(lines.every((line) => visibleWidth(line) <= 40));
+
+	const before = lines.join("\n");
 	app.handleInput("o");
-	assert.match(app.render(40).join("\n"), /TAIL-MARK/);
-	app.handleInput("\x1b");
-	const back = app.render(40).join("\n");
-	assert.doesNotMatch(back, /· full line/);
-	assert.match(back, /segment/);
-	app.dispose();
+	assert.equal(app.render(40).join("\n"), before);
+	app.handleInput("v");
+	app.handleInput("j");
+	assert.match(app.render(40)[second - 1], /\x1b\[4;33m(?:(?!\x1b\[0m).)*ASCII-TAIL/);
+	app.handleInput("?");
+	const help = app.render(40).join("\n");
+	assert.match(help, /half-page/);
+	assert.doesNotMatch(help, /full selected line/);
 });
 
-test("an unchanged poll keeps the manual page viewport", async () => {
+test("visual range underlines wrapped Markdown heading text without changing its color", async (t) => {
+	const heading = `# ${"heading ".repeat(8)}HEADING-TAIL`;
+	const fixture = makeFixture({ items: [{ id: "i1", kind: "user", label: "You", text: `${heading}\nnext line` }] });
+	const app = appFor(fixture);
+	t.after(() => app.dispose());
+	await app.mount();
+
+	app.render(40);
+	app.handleInput("v");
+	app.handleInput("j");
+	const continuation = app.render(40).find((line) => line.includes("HEADING-TAIL"));
+	assert.match(stripVTControlCharacters(continuation), /^ {4}\S/);
+	assert.match(continuation, /\x1b\[4;33m(?:(?!\x1b\[0m).)*\x1b\[1;36m[^\x1b]*HEADING-TAIL/);
+});
+
+test("an unchanged poll keeps the manually scrolled viewport", async () => {
 	const items = [{ id: "i1", kind: "user", label: "You", text: Array.from({ length: 40 }, (_, index) => `line ${index}`).join("\n") }];
 	const fixture = makeFixture({ items });
 	const app = appFor(fixture, { pollMs: 5 });
 	await app.mount();
-	app.handleInput("\x1b[6~");
-	app.handleInput("\x1b[6~");
+	const initial = app.render(100).join("\n");
+	app.handleInput("d");
+	app.handleInput("d");
 	const before = app.render(100).join("\n");
+	assert.notEqual(before, initial);
 	await settle();
 	const after = app.render(100).join("\n");
 	assert.equal(after, before);
@@ -465,22 +702,20 @@ test("tool results start collapsed, Enter toggles the summary, and collapsed con
 	app.dispose();
 });
 
-test("a long tool label keeps its line count visible without shortening the full-line title", async (t) => {
+test("a tool-only transcript keeps its collapsed selection and line count visible", async (t) => {
 	const label = `Tool read ${"漢".repeat(30)} raw-file.txt · 1 line`;
 	const fixture = makeFixture({ items: [{ id: "i1", kind: "tool", label, text: "tool output" }] });
 	const app = appFor(fixture);
 	t.after(() => app.dispose());
 	await app.mount();
 
+	app.handleInput("j");
+	app.handleInput("k");
 	for (const width of [20, 40, 100]) {
 		const rendered = app.render(width).map(stripVTControlCharacters);
 		assert.match(rendered.find((line) => line.startsWith("▸ ▸ ")) ?? "", /… · 1 line/);
 		assert.ok(rendered.every((line) => visibleWidth(line) <= width));
 	}
-
-	app.handleInput("\r");
-	app.handleInput("o");
-	assert.ok(app.render(120).map(stripVTControlCharacters).includes(`${label} · line 1 · full line`));
 });
 
 test("comma and period skip collapsed tools but land on expanded ones", async () => {
@@ -651,13 +886,14 @@ test("a changed snapshot refreshes styled rows and their raw anchors", async (t)
 	assert.deepEqual(fixture.posts[0].anchor, { itemId: "i1", start: prefix.length, end: prefix.length + quote.length, quote, sourceText: quote });
 });
 
-test("an idle poll keeps a collapsed tool summary selected", async (t) => {
+test("polling and resizing keep a manually scrolled viewport and the collapsed tool selection", async (t) => {
 	const items = [
-		{ id: "i1", kind: "user", label: "You", text: "before" },
+		{ id: "i1", kind: "user", label: "You", text: "x".repeat(90) },
 		{ id: "i2", kind: "tool", label: "Tool bash · 1 line", text: "tool raw" },
-		{ id: "i3", kind: "assistant", label: "Assistant", text: "after" },
+		{ id: "i3", kind: "assistant", label: "Assistant", text: ["after", ...Array.from({ length: 30 }, (_, index) => `more ${index}`)].join("\n") },
 	];
 	const fixture = makeFixture({ items });
+	fixture.tui.terminal.rows = 12;
 	const baseFetch = fixture.fetchImpl;
 	let selected = false;
 	let snapshotRead = false;
@@ -676,7 +912,12 @@ test("an idle poll keeps a collapsed tool summary selected", async (t) => {
 	const app = appFor(fixture, { pollMs: 5 });
 	t.after(() => app.dispose());
 	await app.mount();
+	app.render(100);
 	app.handleInput("j");
+	app.handleInput("d");
+	const scrolled = app.render(100).join("\n");
+	assert.match(stripVTControlCharacters(scrolled.split("\n")[2]), /^  Assistant\b/);
+	assert.doesNotMatch(stripVTControlCharacters(scrolled), /^▸ ▸ Tool bash/m);
 	selected = true;
 	const renderedPoll = Promise.withResolvers();
 	const deadline = setTimeout(() => renderedPoll.reject(new Error("No snapshot poll rendered after selecting the tool")), 1000);
@@ -685,6 +926,27 @@ test("an idle poll keeps a collapsed tool summary selected", async (t) => {
 		if (snapshotRead) renderedPoll.resolve();
 	};
 	await renderedPoll.promise;
+	assert.equal(app.render(100).join("\n"), scrolled);
+	items.push({ id: "i4", kind: "user", label: "You", text: "new prompt" });
+	app.handleInput("\x12");
+	await settle();
+	assert.equal(app.render(100).join("\n"), scrolled);
+	items[0] = { ...items[0], text: "x".repeat(150) };
+	app.handleInput("\x12");
+	await settle();
+	assert.equal(app.render(100).join("\n"), scrolled);
+	const assertTop = () => {
+		const screen = app.render(40).map(stripVTControlCharacters);
+		assert.doesNotMatch(screen.join("\n"), /^▸ ▸ Tool bash/m);
+		assert.equal(screen[2], "  Assistant");
+		assert.match(screen[3], /^  1 after$/);
+	};
+	assertTop();
+	fixture.tui.terminal.rows = 14;
+	assertTop();
+	fixture.tui.terminal.rows = 12;
+	assert.equal(app.render(100).join("\n"), scrolled);
+	app.handleInput("u");
 	assert.match(app.render(100).map(stripVTControlCharacters).join("\n"), /^▸ ▸ Tool bash · 1 line/m);
 	app.handleInput("j");
 	app.handleInput("c");
@@ -693,4 +955,6 @@ test("an idle poll keeps a collapsed tool summary selected", async (t) => {
 	await settle();
 	assert.equal(fixture.posts[0].anchor.itemId, "i3");
 	assert.equal(fixture.posts[0].anchor.quote, "after");
+	app.handleInput("G");
+	assert.match(app.render(100).join("\n"), /›[^\n]*new prompt/);
 });

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { stripVTControlCharacters } from "node:util";
 import { CURSOR_MARKER, Editor, SelectList, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "pi-annotate-tui";
 import {
 	REVIEW_POLL_MS,
@@ -60,6 +61,10 @@ function wrappedMarkdown(text, width) {
 	);
 }
 
+function readingLength(text) {
+	return stripVTControlCharacters(text).replace(/\s/g, "").length;
+}
+
 function compactText(text) {
 	return safeText(text).replace(/\s+/g, " ").trim();
 }
@@ -110,7 +115,6 @@ export class AnnotationApp {
 		this.target = undefined;
 		this.client = undefined;
 		this.connected = false;
-		this.detail = undefined;
 		this.generation = 0;
 		this.sourceGeneration = 0;
 		this.polling = false;
@@ -118,7 +122,9 @@ export class AnnotationApp {
 		this.refreshing = false;
 		this.items = [];
 		this.markdownLines = new WeakMap();
+		this.wrappedItems = new WeakMap();
 		this.flatEntriesCache = undefined;
+		this.visualCache = undefined;
 		this.notes = [];
 		this.expandedTools = new Set();
 		this.itemIndex = 0;
@@ -126,6 +132,8 @@ export class AnnotationApp {
 		this.noteIndex = 0;
 		this.focus = "transcript";
 		this.scroll = 0;
+		this.readingAnchor = undefined;
+		this.transcriptWidth = 0;
 		this.noteOffset = 0;
 		this.visualStart = undefined;
 		this.draft = undefined;
@@ -247,7 +255,6 @@ export class AnnotationApp {
 		this.connected = false;
 		this.draft = undefined;
 		this.visualStart = undefined;
-		this.detail = undefined;
 		this.items = [];
 		this.notes = [];
 		this.expandedTools.clear();
@@ -255,7 +262,7 @@ export class AnnotationApp {
 		this.lineIndex = 0;
 		this.noteIndex = 0;
 		this.noteOffset = 0;
-		this.scroll = 0;
+		this.setScroll(0);
 		this.picker = undefined;
 		this.tui.terminal.setTitle?.(`Pi annotate · ${sourceName(source)}`);
 		this.setStatus(`Connecting to ${sourceName(source)}…`);
@@ -328,11 +335,14 @@ export class AnnotationApp {
 				: next;
 		});
 		const unchanged = !resetPosition && previousItems.length === items.length && items.every((item, index) => item === previousItems[index]);
+		const { transcriptWidth: width, transcriptViewport: height, visualCache: previousLayout } = this;
+		const remap = !resetPosition && !unchanged && previousLayout?.items === previousItems && previousLayout.width === width;
+		const keepSelectionVisible = remap && this.selectionVisible(previousLayout, height);
 		this.items = unchanged ? previousItems : items;
 		if (resetPosition) {
 			this.itemIndex = 0;
-			this.lineIndex = 0;
-			this.scroll = 0;
+			this.lineIndex = items[0] && this.collapsed(items[0]) ? -1 : 0;
+			this.setScroll(0);
 		} else {
 			const found = this.items.findIndex((item) => item.id === previousId);
 			this.itemIndex = found >= 0 ? found : Math.max(0, Math.min(this.itemIndex, this.items.length - 1));
@@ -343,7 +353,11 @@ export class AnnotationApp {
 				this.lineIndex = Math.max(0, Math.min(this.lineIndex, lines - 1));
 			}
 		}
-		if (!unchanged) this.ensureSelection();
+		if (remap) {
+			const layout = this.visualRows(width);
+			this.remapScroll(previousLayout, layout);
+			if (keepSelectionVisible) this.restoreSelectionVisibility(layout, height);
+		}
 	}
 
 	applyNotes(notes, resetPosition = false) {
@@ -399,19 +413,117 @@ export class AnnotationApp {
 		return entries;
 	}
 
+	visualRows(width = this.transcriptWidth || this.tui.terminal.columns || 80) {
+		const entries = this.flatEntries();
+		if (this.visualCache?.entries === entries && this.visualCache.width === width) return this.visualCache;
+		if (this.visualCache?.entries !== entries) this.readingAnchor = undefined;
+		const rows = [];
+		const starts = [];
+		let numberWidth = 4;
+		for (const entry of entries) if (entry.type === "line") numberWidth = Math.max(numberWidth, String(entry.lineIndex + 1).length + 2);
+		const contentWidth = Math.max(1, width - numberWidth);
+		let fragmentsByLine;
+		for (const [entryIndex, entry] of entries.entries()) {
+			starts.push(rows.length);
+			if (entry.type === "head") {
+				rows.push({ entryIndex });
+				if (!entry.collapsed) {
+					let wrappedItem = this.wrappedItems.get(entry.item);
+					if (wrappedItem?.width !== contentWidth) {
+						wrappedItem = { width: contentWidth, fragmentsByLine: [] };
+						this.wrappedItems.set(entry.item, wrappedItem);
+					}
+					fragmentsByLine = wrappedItem.fragmentsByLine;
+				}
+				continue;
+			}
+			let fragments = fragmentsByLine[entry.lineIndex];
+			if (!fragments) {
+				let text;
+				if (entry.item.kind === "tool") {
+					text = plainRow(entry.text);
+				} else {
+					let lines = this.markdownLines.get(entry.item);
+					if (!lines) {
+						lines = markdownTextLines(entry.item.text);
+						this.markdownLines.set(entry.item, lines);
+					}
+					text = lines[entry.lineIndex];
+				}
+				fragments = wrapTextWithAnsi(text, contentWidth);
+				fragmentsByLine[entry.lineIndex] = fragments;
+			}
+			for (const [fragmentIndex, fragment] of fragments.entries()) {
+				rows.push({ entryIndex, fragmentIndex, text: fragment });
+			}
+		}
+		starts.push(rows.length);
+		this.visualCache = { items: this.items, entries, width, rows, starts, numberWidth };
+		return this.visualCache;
+	}
+
+	setScroll(scroll) {
+		if (scroll !== this.scroll) this.readingAnchor = undefined;
+		this.scroll = scroll;
+	}
+
+	remapScroll(previousLayout, { entries, starts, rows, width }) {
+		const row = previousLayout.rows[this.scroll];
+		if (!row) return;
+		const { item, lineIndex } = previousLayout.entries[row.entryIndex];
+		const index = entries.findIndex((entry) => entry.item.id === item.id && entry.lineIndex === lineIndex);
+		if (index < 0) return;
+		if (width !== previousLayout.width && entries === previousLayout.entries && row.fragmentIndex !== undefined) {
+			const anchor = this.readingAnchor;
+			this.readingAnchor = undefined;
+			let offset = 0;
+			if (anchor?.row === row) offset = anchor.offset;
+			else {
+				for (let i = previousLayout.starts[row.entryIndex]; i < this.scroll; i++) {
+					offset += readingLength(previousLayout.rows[i].text);
+				}
+			}
+			let end = 0;
+			for (let i = starts[index]; i < starts[index + 1]; i++) {
+				end += readingLength(rows[i].text);
+				if (offset >= end) continue;
+				this.setScroll(i);
+				this.readingAnchor = { row: rows[i], offset };
+				return;
+			}
+		}
+		this.setScroll(Math.min(starts[index] + (row.fragmentIndex ?? 0), starts[index + 1] - 1));
+	}
+
 	selectedGlobalLine() {
 		this.flatEntries();
 		const start = this.flatEntriesCache.starts[this.itemIndex];
 		return start === undefined ? 0 : start + this.lineIndex + 1;
 	}
 
-	ensureSelection() {
-		const item = this.items[this.itemIndex];
-		if (item && this.collapsed(item)) this.lineIndex = -1;
+	selectionVisible({ starts }, height) {
 		const line = this.selectedGlobalLine();
-		if (line < this.scroll) this.scroll = line;
-		const bottom = this.scroll + Math.max(1, this.transcriptViewport) - 1;
-		if (line > bottom) this.scroll = Math.max(0, line - Math.max(1, this.transcriptViewport) + 1);
+		return starts[line] < this.scroll + height && starts[line + 1] > this.scroll;
+	}
+
+	restoreSelectionVisibility(layout, height) {
+		if (!this.selectionVisible(layout, height)) this.revealSelection(layout, height);
+	}
+
+	revealSelection({ starts }, height) {
+		const line = this.selectedGlobalLine();
+		const start = starts[line];
+		const end = starts[line + 1];
+		if (end === undefined) return;
+		const bottom = this.scroll + height;
+		if (end - start > height) {
+			if (end <= this.scroll || start >= bottom) this.setScroll(start);
+		} else if (start < this.scroll) this.setScroll(start);
+		else if (end > bottom) this.setScroll(end - height);
+	}
+
+	ensureSelection() {
+		this.revealSelection(this.visualRows(), this.transcriptViewport);
 	}
 
 	moveLine(delta) {
@@ -448,16 +560,12 @@ export class AnnotationApp {
 		this.ensureSelection();
 	}
 
-	pageTranscript(direction) {
-		const lines = this.flatEntries().filter(entry => entry.selectable);
-		const current = lines.findIndex(entry => entry.itemIndex === this.itemIndex && entry.lineIndex === this.lineIndex);
-		if (current < 0) return;
-		const page = Math.max(1, Math.floor(this.transcriptViewport / 2));
-		const next = lines[Math.max(0, Math.min(lines.length - 1, current + page * direction))];
-		this.itemIndex = next.itemIndex;
-		this.lineIndex = next.lineIndex;
-		this.visualStart = undefined;
-		this.ensureSelection();
+	halfPage(direction) {
+		const { rows } = this.visualRows();
+		const height = Math.max(1, this.transcriptViewport);
+		const page = Math.max(1, Math.floor(height / 2));
+		const maxScroll = Math.max(0, rows.length - height);
+		this.setScroll(Math.max(0, Math.min(maxScroll, this.scroll + direction * page)));
 	}
 
 	selectNote(index) {
@@ -738,20 +846,6 @@ export class AnnotationApp {
 			this.tui.requestRender();
 			return;
 		}
-		if (this.detail) {
-			if (matchesKey(data, "escape") || data === "o" || data === "q") {
-				this.detail = undefined;
-				this.tui.requestRender();
-				return;
-			}
-			const bodyHeight = Math.max(1, (this.tui.terminal.rows ?? 24) - 4);
-			if (data === "j" || matchesKey(data, "down")) this.detail.offset += 1;
-			else if (data === "k" || matchesKey(data, "up")) this.detail.offset = Math.max(0, this.detail.offset - 1);
-			else if (matchesKey(data, "pageDown") || matchesKey(data, "ctrl+d")) this.detail.offset += Math.max(1, bodyHeight - 1);
-			else if (matchesKey(data, "pageUp") || matchesKey(data, "ctrl+u")) this.detail.offset = Math.max(0, this.detail.offset - Math.max(1, bodyHeight - 1));
-			this.tui.requestRender();
-			return;
-		}
 		if (data === "q") {
 			this.finish();
 			return;
@@ -824,6 +918,13 @@ export class AnnotationApp {
 				return;
 			}
 		}
+		const halfPageDown = data === "d" || matchesKey(data, "ctrl+d");
+		const halfPageUp = data === "u" || matchesKey(data, "ctrl+u");
+		if (this.focus === "transcript" && (halfPageDown || halfPageUp)) {
+			this.halfPage(halfPageDown ? 1 : -1);
+			this.tui.requestRender();
+			return;
+		}
 		if (this.focus === "transcript" && matchesKey(data, "enter")) {
 			const item = this.items[this.itemIndex];
 			if (item?.kind === "tool") {
@@ -868,18 +969,8 @@ export class AnnotationApp {
 			this.tui.requestRender();
 			return;
 		}
-		if (matchesKey(data, "pageDown") || matchesKey(data, "ctrl+d")) {
-			this.pageTranscript(1);
-			this.tui.requestRender();
-			return;
-		}
-		if (matchesKey(data, "pageUp") || matchesKey(data, "ctrl+u")) {
-			this.pageTranscript(-1);
-			this.tui.requestRender();
-			return;
-		}
 		if (data === "g") {
-			this.scroll = 0;
+			this.setScroll(0);
 			this.itemIndex = 0;
 			this.lineIndex = this.items[0] && this.collapsed(this.items[0]) ? -1 : 0;
 			this.tui.requestRender();
@@ -890,6 +981,8 @@ export class AnnotationApp {
 			const item = this.items[this.itemIndex];
 			this.lineIndex = item && this.collapsed(item) ? -1 : Math.max(0, (item?.text.split("\n").length ?? 1) - 1);
 			this.ensureSelection();
+			const { rows } = this.visualRows();
+			this.setScroll(Math.max(0, rows.length - Math.max(1, this.transcriptViewport)));
 			this.tui.requestRender();
 			return;
 		}
@@ -901,19 +994,6 @@ export class AnnotationApp {
 			}
 			this.visualStart = { itemIndex: this.itemIndex, lineIndex: this.lineIndex };
 			this.setStatus("Visual line selection. Move with j/k, then press c.");
-			return;
-		}
-		if (data === "o") {
-			const item = this.items[this.itemIndex];
-			const line = item?.text.split("\n")[this.lineIndex];
-			if (item && this.collapsed(item)) {
-				this.setStatus("Expand this tool result before opening a line.", true);
-				return;
-			}
-			if (item && line !== undefined) {
-				this.detail = { title: `${item.label} · line ${this.lineIndex + 1}`, text: line, offset: 0 };
-				this.setStatus("Full line. j/k or PgUp/PgDn scroll; Esc closes.");
-			}
 			return;
 		}
 		if (data === "c") {
@@ -935,27 +1015,28 @@ export class AnnotationApp {
 	}
 
 	transcriptLines(width, height) {
-		const entries = this.flatEntries();
+		const { transcriptWidth: previousWidth, transcriptViewport: previousHeight, visualCache: previousLayout } = this;
+		const resized = width !== previousWidth || height !== previousHeight;
+		const layout = this.visualRows(width);
+		if (resized && previousLayout?.items === this.items && previousLayout.width === previousWidth) {
+			const keepSelectionVisible = this.selectionVisible(previousLayout, previousHeight);
+			if (width !== previousWidth) this.remapScroll(previousLayout, layout);
+			if (keepSelectionVisible) this.restoreSelectionVisibility(layout, height);
+		}
+		this.transcriptWidth = width;
+		this.transcriptViewport = height;
+		const { entries, rows, numberWidth } = layout;
 		const selectedLine = this.selectedGlobalLine();
-		const styledLine = ({ item, lineIndex }) => {
-			let lines = this.markdownLines.get(item);
-			if (!lines) {
-				lines = markdownTextLines(item.text);
-				this.markdownLines.set(item, lines);
-			}
-			return lines[lineIndex];
-		};
 		const visual =
 			this.visualStart && this.visualStart.itemIndex === this.itemIndex
 				? [Math.min(this.visualStart.lineIndex, this.lineIndex), Math.max(this.visualStart.lineIndex, this.lineIndex)]
 				: undefined;
-		const maxScroll = Math.max(0, entries.length - height);
-		this.scroll = Math.max(0, Math.min(this.scroll, maxScroll));
+		const maxScroll = Math.max(0, rows.length - height);
+		this.setScroll(Math.max(0, Math.min(this.scroll, maxScroll)));
 		const lines = [];
-		let numberWidth = 4;
-		for (const entry of entries) if (entry.type === "line") numberWidth = Math.max(numberWidth, String(entry.lineIndex + 1).length + 2);
-		for (let index = this.scroll; index < Math.min(entries.length, this.scroll + height); index++) {
-			const entry = entries[index];
+		for (let index = this.scroll; index < Math.min(rows.length, this.scroll + height); index++) {
+			const row = rows[index];
+			const entry = entries[row.entryIndex];
 			if (entry.type === "head") {
 				const marker = entry.itemIndex === this.itemIndex ? "▸" : " ";
 				const indicator = entry.item.kind === "tool" ? (entry.collapsed ? "▸ " : "▾ ") : "";
@@ -964,15 +1045,15 @@ export class AnnotationApp {
 				lines.push(fit(entry.itemIndex === this.itemIndex && entry.lineIndex === this.lineIndex ? selected(raw) : raw, width));
 				continue;
 			}
-			const isSelected = index === selectedLine;
+			const isSelected = row.entryIndex === selectedLine;
 			const inVisual = visual !== undefined && entry.itemIndex === this.itemIndex && entry.lineIndex >= visual[0] && entry.lineIndex <= visual[1];
-			const number = String(entry.lineIndex + 1).padStart(Math.max(1, numberWidth - 2));
-			const text = entry.item.kind === "tool" ? plainRow(entry.text) : styledLine(entry);
-			const raw = `${isSelected ? "›" : " "}${dim(number)} ${text}`;
-			let styled = raw;
-			if (isSelected) styled = selected(raw);
-			else if (inVisual) styled = warning(raw);
-			lines.push(fit(styled, width));
+			const first = row.fragmentIndex === 0;
+			const number = first
+				? String(entry.lineIndex + 1).padStart(Math.max(1, numberWidth - 2))
+				: " ".repeat(Math.max(1, numberWidth - 2));
+			const raw = `${first && isSelected ? "›" : " "}${dim(number)} ${row.text}`;
+			const style = isSelected ? "7" : inVisual ? "4;33" : undefined;
+			lines.push(fit(style ? paint(style, raw.replaceAll(`${ESC}0m`, `${ESC}0m${ESC}${style}m`)) : raw, width));
 		}
 		while (lines.length < height) lines.push("");
 		return lines;
@@ -1061,10 +1142,10 @@ export class AnnotationApp {
 			bold("Pi annotate keys"),
 			"",
 			"j / k, ↑ / ↓      move transcript line; notes focus moves cards",
+			"d / u, Ctrl+D/U   half-page transcript scroll",
 			"Enter             expand or collapse the selected tool result",
 			", / .             previous / next message; skips collapsed tools",
-			"PgUp / PgDn       scroll transcript or selected thread",
-			"o                 open the full selected line, Esc closes",
+			"PgUp / PgDn       scroll the selected thread",
 			"v                 start visual line selection, then c",
 			"c                 draft a note on the selected line",
 			"Enter             save draft (never sends)",
@@ -1086,22 +1167,11 @@ export class AnnotationApp {
 	}
 
 	footerLines(width) {
-		const hint = "j/k line · Enter tool · ,/. message · o full line · c note · s send · r reply · Tab focus · a append · ? help · q quit";
+		const hint = "j/k line · d/u page transcript · Enter tool · ,/. message · c note · s send · r reply · Tab focus · a append · ? help · q quit";
 		let state = this.status;
 		if (this.busy) state = warning("Working…");
 		else if (this.failed) state = errorPaint(this.status);
 		return [fit(state, width), fit(dim(hint), width)];
-	}
-
-	detailLines(width, height) {
-		const inner = Math.max(4, width - 2);
-		const body = wrapped(this.detail.text, inner);
-		const visible = Math.max(0, height - 2);
-		this.detail.offset = Math.max(0, Math.min(this.detail.offset, Math.max(0, body.length - visible)));
-		const lines = [fit(accent(bold(`${this.detail.title} · full line`)), width), fit(dim("│"), width)];
-		for (const line of body.slice(this.detail.offset, this.detail.offset + visible)) lines.push(fit(`${dim("│")} ${line}`, width));
-		while (lines.length < height) lines.push("");
-		return lines.slice(0, height);
 	}
 
 	render(width) {
@@ -1119,25 +1189,21 @@ export class AnnotationApp {
 		let body = [];
 		if (this.help) {
 			body = this.helpLines(screenWidth, bodyHeight);
-		} else if (this.detail) {
-			body = this.detailLines(screenWidth, bodyHeight);
 		} else {
 			const wide = screenWidth >= 100;
 			if (wide) {
 				const leftWidth = Math.floor(screenWidth * 0.6);
 				const rightWidth = Math.max(16, screenWidth - leftWidth - 1);
 				const left = this.transcriptLines(leftWidth, bodyHeight);
-				this.transcriptViewport = bodyHeight;
 				const right = this.notesLines(rightWidth, bodyHeight);
 				this.notesViewport = bodyHeight;
 				body = Array.from({ length: bodyHeight }, (_, index) => `${pad(left[index] ?? "", leftWidth)}${dim("│")}${pad(right[index] ?? "", rightWidth)}`);
 			} else if (bodyHeight < 3) {
-				this.transcriptViewport = this.notesViewport = bodyHeight;
+				this.notesViewport = bodyHeight;
 				body = this.focus === "notes" ? this.notesLines(screenWidth, bodyHeight) : this.transcriptLines(screenWidth, bodyHeight);
 			} else {
 				const transcriptHeight = Math.ceil((bodyHeight - 1) / 2);
 				const notesHeight = bodyHeight - transcriptHeight - 1;
-				this.transcriptViewport = transcriptHeight;
 				this.notesViewport = notesHeight;
 				const transcript = this.transcriptLines(screenWidth, transcriptHeight);
 				const notes = this.notesLines(screenWidth, notesHeight);
