@@ -41,7 +41,7 @@ herdr-app do tab.new --name "Pi Annotation" --folder "$PWD" --argv '["/absolute/
 
 Use `,` and `.` to jump to the previous and next message. Press `c` to write a note on the selected line, `Enter` to save the draft, and `s` to choose where to send it. Select an existing thread and press `r` to reply. Press `?` for other keys.
 
-The transcript starts with the current conversation. Long and wrapped lines keep their original text.
+The transcript starts with the current conversation. Long lines wrap at the pane width; `d` and `u` scroll half a page.
 
 ## Send notes to Pi
 
