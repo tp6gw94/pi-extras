@@ -24,10 +24,11 @@ function headingLevels(text: string): number[] {
 }
 
 describe("package layout", () => {
-	it("has the nine extensions, each with an index.ts", () => {
+	it("has the expected extensions, each with an index.ts", () => {
 		assert.deepEqual(extensions, [
 			"annotation",
 			"hooks",
+			"hunk-herdr",
 			"inline-skills",
 			"quota-resume",
 			"ralph",
