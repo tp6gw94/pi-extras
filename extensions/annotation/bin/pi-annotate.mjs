@@ -16,7 +16,8 @@ Options:
 Keys:
   Transcript: j/k or ↑/↓ move; d/u or Ctrl+D/U scroll half-page; Enter toggles tool output
               ,/. previous/next message; v visual selection; c draft note
-  Notes: s send with destination; r reply; a append pending notes to the source editor
+  Notes: j/k or ↓/↑ scroll one row; PgUp/PgDn scroll one page; ,/. previous/next note
+         s send with destination; r reply; a append pending notes to the source editor
          e edit or d delete the selected pending note
   Composer: Enter saves a note or sends a reply
   Tab switch panes; R search again; q quit; Esc closes the composer or keeps the anchor

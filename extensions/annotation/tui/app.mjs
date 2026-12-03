@@ -134,7 +134,7 @@ export class AnnotationApp {
 		this.scroll = 0;
 		this.readingAnchor = undefined;
 		this.transcriptWidth = 0;
-		this.noteOffset = 0;
+		this.resetNoteScroll();
 		this.visualStart = undefined;
 		this.draft = undefined;
 		this.picker = undefined;
@@ -261,7 +261,7 @@ export class AnnotationApp {
 		this.itemIndex = 0;
 		this.lineIndex = 0;
 		this.noteIndex = 0;
-		this.noteOffset = 0;
+		this.resetNoteScroll();
 		this.setScroll(0);
 		this.picker = undefined;
 		this.tui.terminal.setTitle?.(`Pi annotate · ${sourceName(source)}`);
@@ -365,11 +365,11 @@ export class AnnotationApp {
 		this.notes = Array.isArray(notes) ? notes : [];
 		if (resetPosition) {
 			this.noteIndex = 0;
-			this.noteOffset = 0;
+			this.resetNoteScroll();
 		} else {
 			const found = this.notes.findIndex((note) => note.id === previousId);
 			this.noteIndex = found >= 0 ? found : Math.max(0, Math.min(this.noteIndex, this.notes.length - 1));
-			if (found < 0) this.noteOffset = 0;
+			if (found < 0) this.resetNoteScroll();
 		}
 	}
 
@@ -568,10 +568,15 @@ export class AnnotationApp {
 		this.setScroll(Math.max(0, Math.min(maxScroll, this.scroll + direction * page)));
 	}
 
+	resetNoteScroll() {
+		this.noteOffset = 0;
+		this.noteScrollDeltas = [];
+	}
+
 	selectNote(index) {
 		if (index < 0 || index === this.noteIndex) return;
 		this.noteIndex = index;
-		this.noteOffset = 0;
+		this.resetNoteScroll();
 	}
 
 	moveNote(delta) {
@@ -871,24 +876,27 @@ export class AnnotationApp {
 			void this.refreshSources();
 			return;
 		}
+		if (this.focus === "notes") {
+			const down = data === "j" || matchesKey(data, "down");
+			const pageDown = matchesKey(data, "pageDown");
+			const pageUp = matchesKey(data, "pageUp");
+			if (down || data === "k" || matchesKey(data, "up") || pageDown || pageUp) {
+				if (this.notes.length === 0) return;
+				const step = pageDown || pageUp ? Math.max(1, this.notesViewport - 1) : 1;
+				this.noteScrollDeltas.push(down || pageDown ? step : -step);
+				this.tui.requestRender();
+				return;
+			}
+			const next = matchesKey(data, ".");
+			if (next || matchesKey(data, ",")) {
+				if (this.notes.length === 0) return;
+				this.moveNote(next ? 1 : -1);
+				this.tui.requestRender();
+				return;
+			}
+		}
 		if (this.focus === "notes" && this.notes.length > 0) {
 			const note = this.selectedNote();
-			if (data === "j" || matchesKey(data, "down")) {
-				this.moveNote(1);
-				this.tui.requestRender();
-				return;
-			}
-			if (data === "k" || matchesKey(data, "up")) {
-				this.moveNote(-1);
-				this.tui.requestRender();
-				return;
-			}
-			if (matchesKey(data, "pageDown") || matchesKey(data, "pageUp")) {
-				const page = Math.max(1, this.notesViewport - 1);
-				this.noteOffset += matchesKey(data, "pageDown") ? page : -page;
-				this.tui.requestRender();
-				return;
-			}
 			if (data === "e" && note?.status === "pending") {
 				this.openDraft(note);
 				return;
@@ -1107,7 +1115,11 @@ export class AnnotationApp {
 			return lines;
 		}
 		const selectedCard = this.cardLines(this.notes[this.noteIndex], this.noteIndex, width);
-		this.noteOffset = Math.max(0, Math.min(this.noteOffset, selectedCard.length - height));
+		const maxOffset = Math.max(0, selectedCard.length - height);
+		const clampOffset = (offset) => Math.max(0, Math.min(offset, maxOffset));
+		this.noteOffset = clampOffset(this.noteOffset);
+		for (const delta of this.noteScrollDeltas) this.noteOffset = clampOffset(this.noteOffset + delta);
+		this.noteScrollDeltas.length = 0;
 		const lines = selectedCard.slice(this.noteOffset, this.noteOffset + height);
 		for (let index = this.noteIndex + 1; index < this.notes.length && lines.length < height; index++) {
 			lines.push(...this.cardLines(this.notes[index], index, width).slice(0, height - lines.length));
@@ -1141,19 +1153,19 @@ export class AnnotationApp {
 		const rows = [
 			bold("Pi annotate keys"),
 			"",
-			"j / k, ↑ / ↓      move transcript line; notes focus moves cards",
-			"d / u, Ctrl+D/U   half-page transcript scroll",
-			"Enter             expand or collapse the selected tool result",
-			", / .             previous / next message; skips collapsed tools",
-			"PgUp / PgDn       scroll the selected thread",
-			"v                 start visual line selection, then c",
+			"j / k, ↓ / ↑      transcript: move by line; notes: scroll by row",
+			"d / u, Ctrl+D/U   transcript: half-page scroll",
+			", / .             transcript: prev/next message (skip collapsed tools); notes: prev/next note",
+			"PgUp / PgDn       notes: scroll by page",
+			"Enter             transcript: expand or collapse the selected tool result",
+			"v                 start visual selection on transcript lines, then c",
 			"c                 draft a note on the selected line",
 			"Enter             save draft (never sends)",
 			"ctrl+s            save and open destination picker",
-			"s                 send selected pending note with destination picker",
-			"r                 reply to selected thread (no picker)",
-			"e / d             edit or delete selected pending note",
-			"a                 append all pending notes to source editor",
+			"s                 focus notes or choose where to send the pending note",
+			"r                 notes: reply to selected thread (no picker)",
+			"e / d             notes: edit or delete selected pending note",
+			"a                 notes: append all pending notes to source editor",
 			"Tab               switch transcript / notes focus",
 			"R                 search again for live Pi sessions",
 			"Ctrl+R            reconnect to the same Pi; keeps your draft",
@@ -1167,7 +1179,9 @@ export class AnnotationApp {
 	}
 
 	footerLines(width) {
-		const hint = "j/k line · d/u page transcript · Enter tool · ,/. message · c note · s send · r reply · Tab focus · a append · ? help · q quit";
+		const hint = this.focus === "notes"
+			? "Notes: j/k scroll row · ,/. note · PgUp/PgDn page · Tab focus · ? help · c note · s send · r reply · a append · q quit"
+			: "j/k line · d/u page transcript · Enter tool · ,/. message · c note · s send · r reply · Tab focus · a append · ? help · q quit";
 		let state = this.status;
 		if (this.busy) state = warning("Working…");
 		else if (this.failed) state = errorPaint(this.status);
