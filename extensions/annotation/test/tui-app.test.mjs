@@ -481,6 +481,26 @@ test("half-page scrolling reaches the tail of one wrapped line and keeps its UTF
 	assert.deepEqual(fixture.posts[0].anchor, { itemId: "i1", start: prefix.length, end: prefix.length + long.length, quote: long, sourceText: long });
 });
 
+test("width changes keep the reading position in the top wrapped line", async (t) => {
+	const text = Array.from({ length: 300 }, (_, index) => `mark${String(index).padStart(3, "0")} 中文\t👩🏽‍💻 **樣式**`).join(" ");
+	const fixture = makeFixture({ items: [{ id: "i1", kind: "user", label: "You", text: `selected above\n${text}` }] });
+	fixture.tui.terminal.rows = 20;
+	const app = appFor(fixture);
+	t.after(() => app.dispose());
+	await app.mount();
+
+	const top = (width) => stripVTControlCharacters(app.render(width)[2]);
+	top(80);
+	for (let page = 0; page < 8; page++) app.handleInput("d");
+	const marker = top(80).trimStart().match(/^mark\d{3}/)[0];
+	for (const width of [45, 37, 40]) assert.match(top(width), new RegExp(`\\b${marker}\\b`), `expected ${marker} at width ${width}`);
+
+	app.handleInput("d");
+	const next = top(40).trimStart().match(/^mark\d{3}/)[0];
+	assert.notEqual(next, marker);
+	assert.match(top(80), new RegExp(`\\b${next}\\b`));
+});
+
 test("notes focus keeps d for deleting a pending note", async (t) => {
 	const anchor = { itemId: "i1", start: 0, end: 5, quote: "hello", sourceText: "hello" };
 	const fixture = makeFixture({

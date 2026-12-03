@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { stripVTControlCharacters } from "node:util";
 import { CURSOR_MARKER, Editor, SelectList, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "pi-annotate-tui";
 import {
 	REVIEW_POLL_MS,
@@ -58,6 +59,10 @@ function wrappedMarkdown(text, width) {
 	return markdownTextLines(String(text ?? "").replace(/\r\n?/g, "\n")).flatMap((line) =>
 		line === "" ? [""] : wrapTextWithAnsi(line, width).map((part) => part.replace(/\s+$/, "")),
 	);
+}
+
+function readingLength(text) {
+	return stripVTControlCharacters(text).replace(/\s/g, "").length;
 }
 
 function compactText(text) {
@@ -127,6 +132,7 @@ export class AnnotationApp {
 		this.noteIndex = 0;
 		this.focus = "transcript";
 		this.scroll = 0;
+		this.readingAnchor = undefined;
 		this.transcriptWidth = 0;
 		this.noteOffset = 0;
 		this.visualStart = undefined;
@@ -256,7 +262,7 @@ export class AnnotationApp {
 		this.lineIndex = 0;
 		this.noteIndex = 0;
 		this.noteOffset = 0;
-		this.scroll = 0;
+		this.setScroll(0);
 		this.picker = undefined;
 		this.tui.terminal.setTitle?.(`Pi annotate · ${sourceName(source)}`);
 		this.setStatus(`Connecting to ${sourceName(source)}…`);
@@ -336,7 +342,7 @@ export class AnnotationApp {
 		if (resetPosition) {
 			this.itemIndex = 0;
 			this.lineIndex = items[0] && this.collapsed(items[0]) ? -1 : 0;
-			this.scroll = 0;
+			this.setScroll(0);
 		} else {
 			const found = this.items.findIndex((item) => item.id === previousId);
 			this.itemIndex = found >= 0 ? found : Math.max(0, Math.min(this.itemIndex, this.items.length - 1));
@@ -410,6 +416,7 @@ export class AnnotationApp {
 	visualRows(width = this.transcriptWidth || this.tui.terminal.columns || 80) {
 		const entries = this.flatEntries();
 		if (this.visualCache?.entries === entries && this.visualCache.width === width) return this.visualCache;
+		if (this.visualCache?.entries !== entries) this.readingAnchor = undefined;
 		const rows = [];
 		const starts = [];
 		let numberWidth = 4;
@@ -455,12 +462,37 @@ export class AnnotationApp {
 		return this.visualCache;
 	}
 
-	remapScroll(previousLayout, { entries, starts }) {
+	setScroll(scroll) {
+		if (scroll !== this.scroll) this.readingAnchor = undefined;
+		this.scroll = scroll;
+	}
+
+	remapScroll(previousLayout, { entries, starts, rows, width }) {
 		const row = previousLayout.rows[this.scroll];
 		if (!row) return;
 		const { item, lineIndex } = previousLayout.entries[row.entryIndex];
 		const index = entries.findIndex((entry) => entry.item.id === item.id && entry.lineIndex === lineIndex);
-		if (index >= 0) this.scroll = Math.min(starts[index] + (row.fragmentIndex ?? 0), starts[index + 1] - 1);
+		if (index < 0) return;
+		if (width !== previousLayout.width && entries === previousLayout.entries && row.fragmentIndex !== undefined) {
+			const anchor = this.readingAnchor;
+			this.readingAnchor = undefined;
+			let offset = 0;
+			if (anchor?.row === row) offset = anchor.offset;
+			else {
+				for (let i = previousLayout.starts[row.entryIndex]; i < this.scroll; i++) {
+					offset += readingLength(previousLayout.rows[i].text);
+				}
+			}
+			let end = 0;
+			for (let i = starts[index]; i < starts[index + 1]; i++) {
+				end += readingLength(rows[i].text);
+				if (offset >= end) continue;
+				this.setScroll(i);
+				this.readingAnchor = { row: rows[i], offset };
+				return;
+			}
+		}
+		this.setScroll(Math.min(starts[index] + (row.fragmentIndex ?? 0), starts[index + 1] - 1));
 	}
 
 	selectedGlobalLine() {
@@ -485,9 +517,9 @@ export class AnnotationApp {
 		if (end === undefined) return;
 		const bottom = this.scroll + height;
 		if (end - start > height) {
-			if (end <= this.scroll || start >= bottom) this.scroll = start;
-		} else if (start < this.scroll) this.scroll = start;
-		else if (end > bottom) this.scroll = end - height;
+			if (end <= this.scroll || start >= bottom) this.setScroll(start);
+		} else if (start < this.scroll) this.setScroll(start);
+		else if (end > bottom) this.setScroll(end - height);
 	}
 
 	ensureSelection() {
@@ -533,7 +565,7 @@ export class AnnotationApp {
 		const height = Math.max(1, this.transcriptViewport);
 		const page = Math.max(1, Math.floor(height / 2));
 		const maxScroll = Math.max(0, rows.length - height);
-		this.scroll = Math.max(0, Math.min(maxScroll, this.scroll + direction * page));
+		this.setScroll(Math.max(0, Math.min(maxScroll, this.scroll + direction * page)));
 	}
 
 	selectNote(index) {
@@ -938,7 +970,7 @@ export class AnnotationApp {
 			return;
 		}
 		if (data === "g") {
-			this.scroll = 0;
+			this.setScroll(0);
 			this.itemIndex = 0;
 			this.lineIndex = this.items[0] && this.collapsed(this.items[0]) ? -1 : 0;
 			this.tui.requestRender();
@@ -950,7 +982,7 @@ export class AnnotationApp {
 			this.lineIndex = item && this.collapsed(item) ? -1 : Math.max(0, (item?.text.split("\n").length ?? 1) - 1);
 			this.ensureSelection();
 			const { rows } = this.visualRows();
-			this.scroll = Math.max(0, rows.length - Math.max(1, this.transcriptViewport));
+			this.setScroll(Math.max(0, rows.length - Math.max(1, this.transcriptViewport)));
 			this.tui.requestRender();
 			return;
 		}
@@ -1000,7 +1032,7 @@ export class AnnotationApp {
 				? [Math.min(this.visualStart.lineIndex, this.lineIndex), Math.max(this.visualStart.lineIndex, this.lineIndex)]
 				: undefined;
 		const maxScroll = Math.max(0, rows.length - height);
-		this.scroll = Math.max(0, Math.min(this.scroll, maxScroll));
+		this.setScroll(Math.max(0, Math.min(this.scroll, maxScroll)));
 		const lines = [];
 		for (let index = this.scroll; index < Math.min(rows.length, this.scroll + height); index++) {
 			const row = rows[index];
