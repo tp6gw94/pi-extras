@@ -20,6 +20,7 @@ export class AuditApp {
 		this.client = client;
 		this.selected = this.listTop = this.scroll = this.threadIndex = 0;
 		this.notes = [];
+		this.workspaceChanged = false;
 		this.revision = 0;
 		this.status = "";
 		this.done = new Promise((resolve) => { this.finish = resolve; });
@@ -42,10 +43,11 @@ export class AuditApp {
 		this.request = true;
 		const revision = this.revision;
 		try {
-			const { notes } = await this.client("GET", "/notes");
+			const { notes, workspaceChanged = false } = await this.client("GET", "/notes");
 			if (revision !== this.revision) return;
-			const changed = JSON.stringify(notes) !== JSON.stringify(this.notes) || this.offline;
+			const changed = JSON.stringify(notes) !== JSON.stringify(this.notes) || workspaceChanged !== this.workspaceChanged || this.offline;
 			this.notes = notes;
+			this.workspaceChanged = workspaceChanged;
 			this.offline = false;
 			if (changed) this.tui.requestRender();
 		} catch {
@@ -63,6 +65,7 @@ export class AuditApp {
 		try {
 			const result = await this.client("POST", path, body);
 			this.notes = result.notes;
+			this.workspaceChanged = result.workspaceChanged ?? false;
 			onSuccess(result);
 		} catch (error) {
 			this.status = `無法完成：${error.message}`;
@@ -136,7 +139,7 @@ export class AuditApp {
 		const status = this.offline ? "Main Pi 已離線。此分頁不會改送到其他 Pi。" : this.status;
 		const footer = this.confirm ? [`送出 ${draftCount} 則草稿 → Main (this Pi)？ Enter 確認 · Esc 取消`] : this.composer
 			? [`${this.composer.findingId} ${this.composer.replyTo ? "回覆" : "留言"} · Enter 儲存草稿 · Esc 取消`, ...this.editor.render(width).slice(0, Math.floor(height / 2))]
-			: [keyHint, ...(status ? [clean(status)] : [])];
+			: [keyHint, ...(this.workspaceChanged ? ["Git 檔案自開啟報告後已有變更。要重跑請用 /decision-audit-herdr refresh。"] : []), ...(status ? [clean(status)] : [])];
 		const bodyHeight = height - 2 - footer.length;
 		this.pageSize = Math.max(1, bodyHeight - 1);
 		const currentRow = this.rows.indexOf(finding);

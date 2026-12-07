@@ -62,6 +62,7 @@ export async function startReview({ source, notesFile, deliver }: {
 	let notes: Note[] = [];
 	let pending: { prompt: string; ids: Set<string> } | undefined;
 	let live = true;
+	let workspaceChanged = false;
 
 	function save(next: Note[]) {
 		const staged = `${file}.${id}.tmp`;
@@ -107,7 +108,7 @@ export async function startReview({ source, notesFile, deliver }: {
 			let noteId: string | undefined;
 			if (!live) throw new Error("Main Pi is no longer available.");
 			if (request.method === "GET" && request.url === "/notes") {
-				response.end(JSON.stringify({ notes }));
+				response.end(JSON.stringify({ notes, workspaceChanged }));
 				return;
 			}
 			if (request.method === "POST" && request.url === "/notes") {
@@ -121,7 +122,7 @@ export async function startReview({ source, notesFile, deliver }: {
 				response.end(JSON.stringify({ error: "Unknown decision audit operation." }));
 				return;
 			}
-			response.end(JSON.stringify({ notes, noteId }));
+			response.end(JSON.stringify({ notes, noteId, workspaceChanged }));
 		} catch (error) {
 			response.statusCode = 400;
 			response.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }));
@@ -148,6 +149,7 @@ export async function startReview({ source, notesFile, deliver }: {
 	}
 	return {
 		id, endpoint, snapshotPath,
+		setWorkspaceChanged(changed: boolean) { workspaceChanged = changed; },
 		accept(prompt: string) {
 			if (pending?.prompt === prompt) {
 				mark(pending.ids, "sent");

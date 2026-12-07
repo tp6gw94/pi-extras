@@ -7,39 +7,56 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil
 import { Type } from "typebox";
 import { openHerdrTab, resolveHerdr } from "../hunk-herdr/herdr.ts";
 import { startReview } from "./review.ts";
+import { workspaceSha } from "./workspace.ts";
 
 const viewer = fileURLToPath(new URL("./view.mjs", import.meta.url));
 const skill = fileURLToPath(new URL("./skills/pi-decision-audit/SKILL.md", import.meta.url));
 const result = (text: string) => ({ content: [{ type: "text" as const, text }], details: undefined });
 
 type Review = Awaited<ReturnType<typeof startReview>>;
+type Latest = { sessionId: string; path: string; reviewKey: string; workspace?: string };
+const latestType = "decision-audit/latest";
+
+function latest(ctx: ExtensionContext, reviewKey?: string): Latest | undefined {
+	const sessionId = ctx.sessionManager.getSessionId();
+	for (const entry of ctx.sessionManager.getBranch().slice().reverse()) {
+		if (entry.type !== "custom" || entry.customType !== latestType) continue;
+		const record = entry.data as Partial<Latest> | undefined;
+		if (record?.sessionId === sessionId && typeof record.path === "string" && typeof record.reviewKey === "string"
+			&& (reviewKey === undefined || record.reviewKey === reviewKey)) {
+			return record as Latest;
+		}
+	}
+}
+
+async function loadReport(cwd: string, path: string) {
+	const absolute = await realpath(resolve(cwd, path.replace(/^@/, "")));
+	return { absolute, source: await readFile(absolute, "utf8") };
+}
 
 export default function (pi: ExtensionAPI) {
 	const reviews = new Map<string, Review>();
 	const starting = new Map<string, Promise<Review>>();
+	const tabs = new Map<string, Promise<string>>();
 	let generation = 0;
 
 	pi.on("resources_discover", () => ({ skillPaths: [skill] }));
-	pi.registerCommand("decision-audit", {
-		description: "Run the bundled Decision Audit skill.",
-		handler: async (args) => { pi.sendUserMessage(`/skill:pi-decision-audit ${args}`.trimEnd(), { expandPromptTemplates: true }); },
-	});
 
-	async function open(path: string, ctx: ExtensionContext) {
+	async function open({ absolute, source }: Awaited<ReturnType<typeof loadReport>>, ctx: ExtensionContext) {
 		const terminal = process.env.HC_TERMINAL_ID;
 		if (!terminal) throw new Error("Open Decision Audit from a local Pi session in Herdr Desktop.");
 		const active = generation;
 		const assertActive = () => {
 			if (active !== generation) throw new Error("The source Pi session ended while opening the report.");
 		};
-		const exec = (command: string, args: string[]) => pi.exec(command, args, { timeout: 15000 });
-		const absolute = await realpath(resolve(ctx.cwd, path.replace(/^@/, "")));
-		const [source, herdr] = await Promise.all([
-			readFile(absolute, "utf8"),
+		const exec = (command: string, args: string[]) => pi.exec(command, args, { cwd: ctx.cwd, timeout: 15000 });
+		const [herdr, workspace] = await Promise.all([
 			resolveHerdr(exec, join(homedir(), ".local", "bin", "herdr-app")),
+			workspaceSha(ctx.cwd, (args) => exec("git", ["--no-optional-locks", ...args])).catch(() => undefined),
 		]);
 		assertActive();
-		const hash = createHash("sha256").update(JSON.stringify([ctx.sessionManager.getSessionId(), absolute, source])).digest("hex");
+		const sessionId = ctx.sessionManager.getSessionId();
+		const hash = createHash("sha256").update(JSON.stringify([sessionId, absolute, source])).digest("hex");
 		let started = starting.get(hash);
 		if (!started) {
 			const notesFile = ctx.sessionManager.getSessionFile() ? join(getAgentDir(), "decision-audit", `${hash}.json`) : undefined;
@@ -54,22 +71,52 @@ export default function (pi: ExtensionAPI) {
 		const review = await started;
 		assertActive();
 		reviews.set(review.id, review);
-		return openHerdrTab({
+		const previous = latest(ctx);
+		const recorded = previous?.reviewKey === hash ? previous : latest(ctx, hash);
+		const baseline = recorded ? recorded.workspace : workspace;
+		if (previous?.reviewKey !== hash) pi.appendEntry<Latest>(latestType, { sessionId, path: absolute, reviewKey: hash, workspace: baseline });
+		review.setWorkspaceChanged(baseline !== undefined && workspace !== undefined && baseline !== workspace);
+		const opened = (tabs.get(hash) ?? Promise.resolve(undefined)).catch(() => undefined).then((reuseTab) => openHerdrTab({
 			run(args) { assertActive(); return exec(herdr, args); },
-			terminal, cwd: ctx.cwd, name: "Decision Audit",
+			terminal, cwd: ctx.cwd, name: "Decision Audit", reuseTab,
 			argv: [process.execPath, viewer, review.snapshotPath, review.endpoint],
-		});
+		}));
+		tabs.set(hash, opened);
+		const tab = await opened;
+		assertActive();
+		return tab;
 	}
 
 	pi.registerCommand("decision-audit-herdr", {
-		description: "Open an existing Decision Audit JSON in a new Herdr tab.",
+		description: "Open this Pi session's decision audit. Use refresh for a new report, or pass an existing JSON path.",
 		async handler(args, ctx) {
-			if (!args.trim()) return ctx.ui.notify("Usage: /decision-audit-herdr <report.json>", "warning");
+			const input = args.trim();
+			const active = generation;
+			const generate = () => {
+				if (active !== generation) return;
+				pi.sendUserMessage("/skill:pi-decision-audit Run a fresh audit of the current task and write the report to a new file.", {
+					deliverAs: "followUp", expandPromptTemplates: true,
+				});
+			};
 			try {
-				const tab = await open(args.trim(), ctx);
+				if (!process.env.HC_TERMINAL_ID) throw new Error("Open Decision Audit from a local Pi session in Herdr Desktop.");
+				if (input === "refresh") return generate();
+				let report;
+				if (input) report = await loadReport(ctx.cwd, input);
+				else {
+					const previous = latest(ctx);
+					if (!previous) return generate();
+					try { report = await loadReport(ctx.cwd, previous.path); }
+					catch (error) {
+						if ((error as NodeJS.ErrnoException).code === "ENOENT") return generate();
+						throw error;
+					}
+				}
+				if (active !== generation) return;
+				const tab = await open(report, ctx);
 				ctx.ui.notify(`Decision Audit opened in Herdr tab ${tab}.`, "info");
 			} catch (error) {
-				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+				if (active === generation) ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
 			}
 		},
 	});
@@ -77,10 +124,13 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "decision_audit_open",
 		label: "Open Decision Audit",
-		description: "Open a completed JSON report in a new Herdr TUI tab connected to this Pi session.",
+		description: "Open a completed JSON report in a Herdr TUI tab connected to this Pi session.",
 		parameters: Type.Object({ path: Type.String({ minLength: 1 }) }),
 		async execute(_id, { path }, _signal, _update, ctx) {
-			const tab = await open(path, ctx);
+			const active = generation;
+			const report = await loadReport(ctx.cwd, path);
+			if (active !== generation) throw new Error("The source Pi session ended while opening the report.");
+			const tab = await open(report, ctx);
 			return result(`Decision Audit opened in Herdr tab ${tab}.`);
 		},
 	});
@@ -109,6 +159,7 @@ export default function (pi: ExtensionAPI) {
 		const active = [...starting.values()];
 		starting.clear();
 		reviews.clear();
+		tabs.clear();
 		await Promise.allSettled(active.map(async (pending) => (await pending).close()));
 	});
 }
