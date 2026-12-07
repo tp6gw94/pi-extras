@@ -27,7 +27,7 @@ Completion: every candidate has been classified, and duplicate effects of a sing
 
 ## 3. Deliver the report
 
-Finish attribution before writing the report so every finding is available without another chat turn. Put the user's focus first, then order topics and findings by impact. Write the JSON in the user's language using [the report format and writing rules](REPORT.md). Read each finding on its own. Revise it until the reader can tell when the choice applies, what changes, and, for a handoff, who takes over or what remains unknown. Use the requested output location, or a fresh temporary directory outside the audited target.
+Finish attribution before writing the report so every finding is available without another chat turn. Put the user's focus first, then order topics and findings by impact. Write the JSON in the user's language using [the ELI5 writing procedure](REPORT.md#explain-each-finding-like-eli5). Explain the situation and consequence to a reader who knows what they asked for but has never seen the code. Run the standalone reading test before opening the report; a reader should not need another finding or a source link to understand this one. Use the requested output location, or a fresh temporary directory outside the audited target.
 
 Call `decision_audit_open` with the JSON path to open the two-pane review in a new Herdr tab connected to this Pi. If opening fails, report the blocker and link the JSON rather than asking the user to run a command. If the user requests a standalone HTML file or has no interactive terminal, [render HTML](REPORT.md#render-html). Do not repeat the findings in chat.
 

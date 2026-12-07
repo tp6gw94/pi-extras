@@ -5,6 +5,7 @@ import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { stripVTControlCharacters } from "node:util";
 import { KeybindingsManager, setKeybindings, setKittyProtocolActive, TUI_KEYBINDINGS } from "pi-annotate-tui";
 import activate from "../index.ts";
 import { AuditApp } from "../app.mjs";
@@ -204,6 +205,28 @@ test("reopening a report keeps drafts without retrying an unconfirmed send", asy
 	t.after(reopened.close);
 	assert.deepEqual((await client(reopened.endpoint)("GET", "/notes")).notes.map((note) => note.status), ["unconfirmed", "draft"]);
 	assert.equal(deliveries, 1);
+});
+
+test("the left pane shows live note totals beside their finding titles", async () => {
+	const notes = [];
+	const app = new AuditApp({ terminal: { rows: 24 }, requestRender() {} }, parseReport(source), async () => ({ notes: [...notes] }));
+	const list = () => app.render(100).map((line) => stripVTControlCharacters(line).split(" │ ")[0]).join("\n");
+	const empty = list();
+	assert.doesNotMatch(empty, /\d+\*/);
+	const user = { author: "user", id: "first", findingId: "D2", text: "Why?", status: "sent" };
+	notes.push(user, { author: "pi", id: "reply", findingId: "D2", replyTo: "first", text: "The setting applies to the lock." },
+		{ author: "user", id: "draft", findingId: "D1", text: "Check the order", status: "draft" });
+	await app.refresh();
+	const marked = list();
+	assert.match(marked, /^> +1\* Accept first/m);
+	assert.match(marked, /^ +2\* Budget is 250 ms/m);
+	assert.match(marked, /^ +Retention/m);
+	assert.equal(marked.indexOf("Accept first"), empty.indexOf("Accept first"));
+	app.handleInput("j");
+	assert.match(list(), /^> +2\* Budget is 250 ms/m);
+	notes.push({ author: "pi", id: "another-reply", findingId: "D2", replyTo: "first", text: "One more detail." });
+	await app.refresh();
+	assert.match(list(), /^> +3\* Budget is 250 ms/m);
 });
 
 test("d and u jump between topic starts without stepping through findings", () => {

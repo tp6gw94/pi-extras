@@ -10,8 +10,8 @@ Write one JSON document. Supply `topics` and `unverified` arrays even when empty
       "title": "Report export",
       "findings": [
         {
-          "title": "Exports are queued instead of generated during the request",
-          "effect": "When someone clicks Export, the server confirms that the export is queued rather than returning a file. A background worker picks up the job and generates the file later.",
+          "title": "Clicking Export puts the request in line",
+          "effect": "When you click Export, the service confirms that it got your request. You do not get the file in that response; a separate worker makes it later.\n\nTechnical detail: HTTP 202 means the export request was added to the queue.",
           "evidence": ["src/exports.ts:42 and src/worker.ts:18 (introduced in e7d31cf)"],
           "observed": "In the local test, the server returned HTTP 202 before the file existed."
         }
@@ -28,15 +28,20 @@ Write one JSON document. Supply `topics` and `unverified` arrays even when empty
 }
 ```
 
-## Write each finding to stand alone
+## Explain each finding like ELI5
 
-The viewer shows one finding at a time. Assume the reader knows the task but has not read the code or the neighboring findings.
+The viewer shows one finding at a time. Explain it to someone who knows the goal but has never seen this code. Use ordinary adult language, not baby talk. The first pass is for understanding; the second is for tracing the decision.
 
-1. Name the chosen behavior in `title`, including the exact value or rule that distinguishes it from the alternatives. Lead with what the setting controls rather than its identifier.
-2. Use the first sentence of `effect` for the trigger and the consequence the user, operator, or reviewer needs to know. Put API calls, field names, and storage details after the consequence. For a handoff, say who does what now and who does what next, as far as the evidence shows. For a limit, say what it applies to and what happens when it is reached. When extending an existing rule, distinguish the new scope from what stayed the same.
-3. Introduce internal terms by their role in this finding: name what the ID identifies, what the status means, or what the component does. Keep exact values and any identifier that is itself part of the decision in `title` or `effect`; use `evidence` for source references.
+1. **Start with a scene.** Before drafting the title, pick the smallest concrete situation from the evidence: someone clicks a button, a job stops halfway, or an operator opens an old record. Start `effect` with a short sentence about what happens to that person or object. Use one action or outcome per sentence. Describe what a thing is for, not what the code calls it: "the number Pi gives a conversation," not "session identifier"; "a job that already finished," not "terminal state." Give each important branch its own sentence. For a handoff, name who takes over; for a limit, name what it limits and what happens at the limit.
+2. **Title the decision, not the implementation.** Write `title` as the shortest statement of what was chosen that distinguishes it from the alternative. Lead with the behavior a reader can recognize. Keep a number or unit in the title when it is the choice; leave code names out of the title unless they are what the user must look for.
+3. **Add technical handles after the explanation.** Preserve exact thresholds, status codes, filenames, and configuration names when they identify the choice. Put details that are useful only for tracing in a short final paragraph of `effect`, labeled "Technical detail" in the user's language. State what an identifier refers to before relying on it. Use the same name for the same object throughout the finding. Keep source locations in `evidence` so the explanation does not read like a code walkthrough.
+4. **Run the standalone reading test.** Hide the technical paragraph and evidence, then say the title and main explanation out loud. Rewrite any sentence that makes the reader stop to ask what a term means, who acts, or what happens next. Keep every condition that could change the outcome. Never add a motive, guarantee, or next step that the evidence cannot support.
 
-Put attribution in `evidence`. Add `proposed: true` for plan-only choices. Keep expected behavior in `effect` and actual results in `observed` only when there is runtime evidence. Use `rationale` only for a recorded reason; a consequence is not evidence of intent. For unverified candidates, name the specific evidence missing in `missing`; `evidence` is optional.
+Before: "Recovery checks terminal state before replaying a cached success."
+
+After: "If the app restarts and a job is already recorded as finished, a missing result file makes recovery stop and report a failure. It won't run the job again under the same attempt number."
+
+Put evidence of attribution in `evidence`. Add `proposed: true` for plan-only choices. Use `observed` only for runtime evidence: name the scenario the test actually exercised and what it showed. Use `rationale` only for a recorded reason. For an unverified item, say what was checked and what is still missing in `missing`; `evidence` is optional.
 
 ## Open the review
 
