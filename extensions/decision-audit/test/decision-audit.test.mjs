@@ -143,8 +143,16 @@ test("the Herdr command starts the audit once, reuses a tab, and refreshes only 
 	process.env.HC_TERMINAL_ID = "source";
 	assert.equal(git(root, ["init", "-q", "--template=", "repo"]).code, 0);
 	assert.equal(git(repo, ["-c", "user.name=Audit Test", "-c", "user.email=audit@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Fixture"]).code, 0);
-	const report = join(root, "report.json"), newReport = join(root, "refresh.json");
+	const report = join(root, "existing report.json"), newReport = join(root, "refresh.json");
 	await writeFile(join(repo, "notes draft.txt"), "Before audit");
+	const complete = pi.commands.get("decision-audit-herdr").getArgumentCompletions;
+	assert.deepEqual(complete("").map(({ label }) => label), ["refresh", "load"]);
+	assert.deepEqual(complete("re").map(({ value }) => value), ["refresh"]);
+	assert.deepEqual(complete("lo").map(({ value }) => value), ["load "]);
+	assert.equal(complete("load "), null);
+	await pi.command("load");
+	assert.match(pi.notifications.at(-1).text, /load <filename>/);
+	assert.equal(pi.sent.length, 0);
 	await pi.command("");
 	assert.equal(pi.sent.length, 1);
 	assert.match(pi.sent[0].prompt, /^\/skill:pi-decision-audit /);
@@ -181,7 +189,7 @@ test("the Herdr command starts the audit once, reuses a tab, and refreshes only 
 	assert.equal((await refreshed("GET", "/notes")).workspaceChanged, false);
 	assert.equal((await notes("GET", "/notes")).notes[0].text, "Keep this draft");
 
-	await pi.command(report);
+	await pi.command(`load "${report}"`);
 	assert.equal(pi.selections.at(-1), reopenedId);
 	assert.equal((await notes("GET", "/notes")).workspaceChanged, true);
 	assert.equal(pi.sent.length, 2);
