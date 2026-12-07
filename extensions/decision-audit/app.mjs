@@ -145,7 +145,12 @@ export class AuditApp {
 		if (!finding) return [bold("決策稽核"), "這份報告沒有可查看的項目。", "q 離開"];
 		const left = Math.min(48, Math.floor(width / 3));
 		const right = width - left - 3;
-		const draftCount = this.notes.filter((note) => note.status === "draft").length;
+		const noteCounts = new Map();
+		let draftCount = 0;
+		for (const note of this.notes) {
+			noteCounts.set(note.findingId, (noteCounts.get(note.findingId) ?? 0) + 1);
+			if (note.status === "draft") draftCount++;
+		}
 		const status = this.offline ? "Main Pi 已離線。此分頁不會改送到其他 Pi。" : this.status;
 		const dialog = this.confirm ? [`送出 ${draftCount} 則草稿 → Main (this Pi)？ Enter 確認 · Esc 取消`] : this.composer
 			? [`${this.composer.findingId} ${this.composer.replyTo ? "回覆" : "留言"} · Enter 儲存草稿 · Esc 取消`, ...this.editor.render(width).slice(0, Math.floor(height / 2))]
@@ -181,8 +186,16 @@ export class AuditApp {
 		}
 		const body = Array.from({ length: bodyHeight }, (_, index) => {
 			const row = this.rows[this.listTop + index];
-			const label = !row ? "" : row === finding ? bold(`> ${row.title.replace(/\s+/g, " ")}`)
-				: row.id ? `  ${row.title.replace(/\s+/g, " ")}` : bold(row.topic.replace(/\s+/g, " "));
+			let label = "";
+			if (row?.id) {
+				const selected = row === finding;
+				const count = noteCounts.get(row.id);
+				const mark = (count ? `${count}*` : "").padStart(3);
+				const title = row.title.replace(/\s+/g, " ");
+				label = selected ? bold(`> ${mark} ${title}`) : `  ${count ? bold(mark) : mark} ${title}`;
+			} else if (row) {
+				label = bold(row.topic.replace(/\s+/g, " "));
+			}
 			return `${pad(label, left)} │ ${detail[this.scroll + index] ?? ""}`;
 		});
 		return [`${pad(bold("決策稽核"), left)} │ ${fit(bold(`${finding.topic.replace(/\s+/g, " ")} · ${this.selected + 1}/${this.report.findings.length}`), right)}`,
