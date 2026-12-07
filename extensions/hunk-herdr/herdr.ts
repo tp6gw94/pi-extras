@@ -50,6 +50,12 @@ export async function openHunkTab(options: {
 	name?: string;
 }): Promise<string> {
 	const { run, terminal, cwd, hunk, endpoint, sessionId, extension, piArgv, name = "Hunk" } = options;
+	return openHerdrTab({ run, terminal, cwd, name, argv: hunkArgv(hunk, endpoint, sessionId, extension, piArgv) });
+}
+
+export async function openHerdrTab({ run, terminal, cwd, argv, name }: {
+	run: Run; terminal: string; cwd: string; argv: string[]; name: string;
+}): Promise<string> {
 	const command = async (...args: string[]): Promise<Json> => {
 		const result = await run(args);
 		if (result.code !== 0) throw new Error("Herdr command failed.");
@@ -74,7 +80,6 @@ export async function openHunkTab(options: {
 		Array.isArray(tab?.terminals) && tab.terminals.some((slot) => slot?.terminal === terminal)))?.id;
 	if (!space) throw new Error("Herdr cannot locate the source terminal.");
 
-	const argv = hunkArgv(hunk, endpoint, sessionId, extension, piArgv);
 	const opened = await command("do", "tab.new", JSON.stringify({ name, space, folder: cwd, argv, focus: true }));
 	if (typeof opened.tab !== "string" || !opened.tab.trim()) throw new Error("Herdr tab.new response contains no tab ID.");
 	return opened.tab;
