@@ -10,7 +10,7 @@ When the Git workspace differs from when the report was first opened, the viewer
 
 ## Review and send notes
 
-- `j` / `k`: switch findings. `d` / `u`: scroll the detail.
+- `j` / `k`: switch findings. `d` / `u`: jump to the first finding in the next or previous topic. Page Down and Page Up scroll the right pane when the detail does not fit.
 - `c`: write a note for the current finding. Enter saves the draft without sending it.
 - `Ctrl+Enter` (or `s`): confirm sending all drafts to **Main (this Pi)**. Only the Pi session that opened the report receives them. Nothing follows window focus.
 - Tab jumps between the finding and notes. `[` / `]` switch threads; `r` saves a reply draft in the shown thread. Pi may answer in chat or use `decision_audit_reply` to post beside the user note.

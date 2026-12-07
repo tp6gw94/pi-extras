@@ -206,6 +206,59 @@ test("reopening a report keeps drafts without retrying an unconfirmed send", asy
 	assert.equal(deliveries, 1);
 });
 
+test("d and u jump between topic starts without stepping through findings", () => {
+	const finding = (title) => ({ title, effect: `${title} detail` });
+	const report = parseReport(JSON.stringify({ scope: "Test audit", topics: [
+		{ title: "Queue", findings: [finding("First request"), finding("Second request")] },
+		{ title: "Queue", findings: [finding("First worker"), finding("Second worker")] },
+	], unverified: [{ title: "Missing proof", missing: "Need a log." }] }));
+	const app = new AuditApp({ terminal: { rows: 24 }, requestRender() {} }, report);
+	const header = () => app.render(100)[0];
+	assert.match(header(), /1\/5/);
+	app.handleInput("u");
+	assert.match(header(), /1\/5/);
+	app.handleInput("d");
+	assert.match(header(), /3\/5/);
+	app.handleInput("j");
+	assert.match(header(), /4\/5/);
+	app.handleInput("u");
+	assert.match(header(), /1\/5/);
+	app.handleInput("d");
+	app.handleInput("d");
+	assert.match(header(), /未確認的事項 · 5\/5/);
+	app.handleInput("d");
+	assert.match(header(), /未確認的事項 · 5\/5/);
+});
+
+test("Page Up and Page Down scroll the right pane only when the detail overflows", () => {
+	const terminal = { rows: 40 };
+	const report = parseReport(JSON.stringify({ scope: "Test audit", topics: [{ title: "Queue", findings: [
+		{ title: "One finding", effect: Array.from({ length: 20 }, (_, i) => `Detail ${i + 1}.`).join("\n") },
+	] }], unverified: [] }));
+	const app = new AuditApp({ terminal, requestRender() {} }, report);
+	const display = () => app.render(100).join("\n");
+	const full = display();
+	assert.match(full, /Detail 20\./);
+	assert.match(full, /d\/u 跳主題/);
+	assert.match(full, /右欄已完整顯示/);
+	assert.doesNotMatch(full, /PgUp\/PgDn/);
+	app.handleInput("\x1b[6~");
+	assert.equal(display(), full);
+
+	terminal.rows = 13;
+	const top = display();
+	assert.match(top, /Detail 1\./);
+	assert.match(top, /PgUp\/PgDn 捲右欄 1–\d+\/\d+/);
+	app.handleInput("\x1b[6~");
+	const scrolled = display();
+	assert.match(scrolled, /1\/1/);
+	assert.doesNotMatch(scrolled, /Detail 1\./);
+	const position = scrolled.match(/PgUp\/PgDn 捲右欄 (\d+)–\d+\/\d+/);
+	assert.ok(position && Number(position[1]) > 1);
+	app.handleInput("\x1b[5~");
+	assert.equal(display(), top);
+});
+
 test("the TUI navigates with j/k and confirms Ctrl+Enter before sending", async () => {
 	setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS));
 	setKittyProtocolActive(true);
