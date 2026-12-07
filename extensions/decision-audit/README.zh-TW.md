@@ -4,7 +4,9 @@
 
 - `/decision-audit-herdr`：這個 Pi 會話沒有可開啟的報告時，自動產出並開啟。已經有報告時，切回仍連線的原分頁；分頁已關就重開同一份。
 - `/decision-audit-herdr refresh`：重新稽核目前任務並開啟新版，保留舊報告的留言。
-- `/decision-audit-herdr /絕對路徑/report.json`：直接開既有報告，不重跑稽核。
+- `/decision-audit-herdr load <檔名>`：直接開既有 JSON 報告，不重跑稽核。可用絕對路徑，或相對於目前 Pi 工作目錄的路徑。
+
+在 Pi 輸入 `/decision-audit-herdr` 後按空白鍵，會看到 `refresh` 和 `load` 的建議。選 `load` 後會留一格空白，接著輸入檔名即可。
 
 如果 Git 工作區和首次開啟報告時不同，TUI 會顯示提醒，不會自動重跑。內建技能也可用 `/skill:pi-decision-audit` 直接呼叫。
 

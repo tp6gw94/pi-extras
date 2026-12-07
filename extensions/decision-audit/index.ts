@@ -16,6 +16,10 @@ const result = (text: string) => ({ content: [{ type: "text" as const, text }], 
 type Review = Awaited<ReturnType<typeof startReview>>;
 type Latest = { sessionId: string; path: string; reviewKey: string; workspace?: string };
 const latestType = "decision-audit/latest";
+const subcommands = [
+	{ value: "refresh", label: "refresh", description: "Run a new audit of the current task" },
+	{ value: "load ", label: "load", description: "Open an existing report: load <filename>" },
+];
 
 function latest(ctx: ExtensionContext, reviewKey?: string): Latest | undefined {
 	const sessionId = ctx.sessionManager.getSessionId();
@@ -88,9 +92,14 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	pi.registerCommand("decision-audit-herdr", {
-		description: "Open this Pi session's decision audit. Use refresh for a new report, or pass an existing JSON path.",
+		description: "Open this Pi session's audit. Options: refresh | load <filename>.",
+		getArgumentCompletions(prefix) {
+			const matches = subcommands.filter(({ label }) => label.startsWith(prefix.trimStart()));
+			return matches.length ? matches : null;
+		},
 		async handler(args, ctx) {
 			const input = args.trim();
+			if (input === "load") return ctx.ui.notify("Usage: /decision-audit-herdr load <filename>", "warning");
 			const active = generation;
 			const generate = () => {
 				if (active !== generation) return;
@@ -102,8 +111,10 @@ export default function (pi: ExtensionAPI) {
 				if (!process.env.HC_TERMINAL_ID) throw new Error("Open Decision Audit from a local Pi session in Herdr Desktop.");
 				if (input === "refresh") return generate();
 				let report;
-				if (input) report = await loadReport(ctx.cwd, input);
-				else {
+				if (input) {
+					const path = input.replace(/^load\s+/, "").replace(/^(@?)(["'])(.*)\2$/, "$1$3");
+					report = await loadReport(ctx.cwd, path);
+				} else {
 					const previous = latest(ctx);
 					if (!previous) return generate();
 					try { report = await loadReport(ctx.cwd, previous.path); }
