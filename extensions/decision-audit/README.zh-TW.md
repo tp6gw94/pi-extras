@@ -2,7 +2,11 @@
 
 [English](README.md)
 
-執行 `/decision-audit [範圍]`，Pi 會稽核它替你做的選擇、產出 JSON，並在 Herdr 開啟雙欄報告。分頁一打開就顯示第一筆。既有報告可用 `/decision-audit-herdr /絕對路徑/report.json` 開啟。內建技能也可用 `/skill:pi-decision-audit` 直接呼叫；名稱不同，不會蓋掉另外安裝的 `decision-audit` 技能。
+- `/decision-audit-herdr`：這個 Pi 會話沒有可開啟的報告時，自動產出並開啟。已經有報告時，切回仍連線的原分頁；分頁已關就重開同一份。
+- `/decision-audit-herdr refresh`：重新稽核目前任務並開啟新版，保留舊報告的留言。
+- `/decision-audit-herdr /絕對路徑/report.json`：直接開既有報告，不重跑稽核。
+
+如果 Git 工作區和首次開啟報告時不同，TUI 會顯示提醒，不會自動重跑。內建技能也可用 `/skill:pi-decision-audit` 直接呼叫。
 
 ## 瀏覽與留言
 

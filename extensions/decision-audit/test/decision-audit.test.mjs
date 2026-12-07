@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
@@ -30,29 +31,48 @@ const client = (socketPath) => (method, path, body) => new Promise((resolve, rej
 	call.end(body === undefined ? undefined : JSON.stringify(body));
 });
 
+function git(cwd, args) {
+	const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+	return { code: result.status ?? 1, stdout: result.stdout };
+}
+
 function mockPi(cwd, terminal) {
-	const tools = new Map(), events = new Map(), commands = new Map(), sent = [];
-	const ctx = { cwd, sessionManager: { getSessionId: () => terminal, getSessionFile: () => undefined } };
-	let tab;
+	const tools = new Map(), events = new Map(), commands = new Map(), sent = [], entries = [];
+	const tabs = new Map(), selections = [], notifications = [];
+	const ctx = {
+		cwd, ui: { notify: (text, level) => notifications.push({ text, level }) },
+		sessionManager: { getSessionId: () => terminal, getSessionFile: () => undefined, getBranch: () => entries },
+	};
+	let tab, opened = 0;
 	activate({
 		on(name, handler) { events.set(name, handler); },
 		registerCommand(name, command) { commands.set(name, command); },
 		registerTool(tool) { tools.set(tool.name, tool); },
 		sendUserMessage(prompt, opts) { sent.push({ prompt, opts }); },
+		appendEntry(customType, data) { entries.push({ type: "custom", customType, data }); },
 		async exec(command, args) {
+			if (command === "git") return git(cwd, args);
 			if (command === "/usr/bin/which") return { code: 0, stdout: "/bin/herdr-app\n" };
 			if (args[0] === "ls") return { code: 0, stdout: JSON.stringify({ spaces: [
 				{ id: "unrelated", tabs: [{ terminals: [{ terminal: "other" }] }] },
-				{ id: `space-${terminal}`, tabs: [{ terminals: [{ terminal }] }] },
+				{ id: `space-${terminal}`, tabs: [{ terminals: [{ terminal }] }, ...tabs.values()] },
 			] }) };
+			if (args[0] === "do" && args[1] === "tab.select") {
+				selections.push(JSON.parse(args[2]).id);
+				return { code: 0, stdout: '{"ok":true}' };
+			}
 			assert.deepEqual(args.slice(0, 2), ["do", "tab.new"]);
-			tab = JSON.parse(args[2]);
-			return { code: 0, stdout: '{"tab":"new-tab"}' };
+			const id = `tab-${++opened}`;
+			tab = { ...JSON.parse(args[2]), id, terminals: [{ terminal: `review-${id}` }] };
+			tabs.set(id, tab);
+			return { code: 0, stdout: JSON.stringify({ tab: id }) };
 		},
 	});
 	return {
-		sent, commands, events, ctx,
+		sent, commands, events, ctx, selections, notifications,
 		tab: () => tab,
+		closeTab: () => tabs.delete(tab.id),
+		command: (args) => commands.get("decision-audit-herdr").handler(args, ctx),
 		call: (name, args) => tools.get(name).execute("tool", args, undefined, undefined, ctx),
 		observe: (text, role = "user") => events.get("message_end")({ message: { role, content: text } }, ctx),
 		close: () => events.get("session_shutdown")(),
@@ -70,8 +90,7 @@ test("a review sends from its Herdr tab to its source Pi and receives an optiona
 		await rm(dir, { recursive: true, force: true });
 	});
 	await writeFile(join(dir, "report.json"), source);
-	await a.commands.get("decision-audit").handler("only queue behavior");
-	assert.deepEqual(a.sent.pop(), { prompt: "/skill:pi-decision-audit only queue behavior", opts: { expandPromptTemplates: true } });
+	assert.equal(a.commands.has("decision-audit"), false);
 	assert.match(a.events.get("resources_discover")().skillPaths[0], /pi-decision-audit\/SKILL\.md$/);
 	process.env.HC_TERMINAL_ID = "a";
 	await a.call("decision_audit_open", { path: "report.json" });
@@ -109,6 +128,65 @@ test("a review sends from its Herdr tab to its source Pi and receives an optiona
 	assert.deepEqual((await fromB("GET", "/notes")).notes, []);
 });
 
+test("the Herdr command starts the audit once, reuses a tab, and refreshes only on request", async (t) => {
+	const root = await mkdtemp(join(tmpdir(), "audit-command-"));
+	const repo = join(root, "repo");
+	const oldTerminal = process.env.HC_TERMINAL_ID;
+	const pi = mockPi(repo, "source");
+	t.after(async () => {
+		await pi.close();
+		if (oldTerminal === undefined) delete process.env.HC_TERMINAL_ID;
+		else process.env.HC_TERMINAL_ID = oldTerminal;
+		await rm(root, { recursive: true, force: true });
+	});
+	process.env.HC_TERMINAL_ID = "source";
+	assert.equal(git(root, ["init", "-q", "--template=", "repo"]).code, 0);
+	assert.equal(git(repo, ["-c", "user.name=Audit Test", "-c", "user.email=audit@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Fixture"]).code, 0);
+	const report = join(root, "report.json"), newReport = join(root, "refresh.json");
+	await writeFile(join(repo, "notes draft.txt"), "Before audit");
+	await pi.command("");
+	assert.equal(pi.sent.length, 1);
+	assert.match(pi.sent[0].prompt, /^\/skill:pi-decision-audit /);
+	assert.equal(pi.sent[0].opts.expandPromptTemplates, true);
+	assert.equal(pi.tab(), undefined);
+	await writeFile(report, source);
+	await pi.call("decision_audit_open", { path: report });
+	const first = pi.tab();
+	const notes = client(first.argv.at(-1));
+	await notes("POST", "/notes", { findingId: "D1", text: "Keep this draft" });
+	await pi.command("");
+	assert.deepEqual(pi.selections, [first.id]);
+	assert.equal(pi.sent.length, 1);
+	assert.equal((await notes("GET", "/notes")).workspaceChanged, false);
+
+	await writeFile(join(repo, "notes draft.txt"), "The untracked file changed again");
+	await pi.command("");
+	assert.deepEqual(pi.selections, [first.id, first.id]);
+	assert.equal((await notes("GET", "/notes")).workspaceChanged, true);
+	assert.equal(pi.sent.length, 1);
+	pi.closeTab();
+	await pi.command("");
+	assert.notEqual(pi.tab().id, first.id);
+	assert.equal(pi.tab().argv.at(-1), first.argv.at(-1));
+	const reopenedId = pi.tab().id;
+
+	await pi.command("refresh");
+	assert.equal(pi.sent.length, 2);
+	assert.match(pi.sent[1].prompt, /fresh audit.*new file/);
+	await writeFile(newReport, source);
+	await pi.call("decision_audit_open", { path: newReport });
+	const refreshed = client(pi.tab().argv.at(-1));
+	assert.deepEqual((await refreshed("GET", "/notes")).notes, []);
+	assert.equal((await refreshed("GET", "/notes")).workspaceChanged, false);
+	assert.equal((await notes("GET", "/notes")).notes[0].text, "Keep this draft");
+
+	await pi.command(report);
+	assert.equal(pi.selections.at(-1), reopenedId);
+	assert.equal((await notes("GET", "/notes")).workspaceChanged, true);
+	assert.equal(pi.sent.length, 2);
+	assert.equal(pi.notifications.at(-1).level, "info");
+});
+
 test("reopening a report keeps drafts without retrying an unconfirmed send", async (t) => {
 	const root = await mkdtemp(join(tmpdir(), "audit-notes-"));
 	t.after(() => rm(root, { recursive: true, force: true }));
@@ -136,12 +214,13 @@ test("the TUI navigates with j/k and confirms Ctrl+Enter before sending", async 
 		const draft = { id: "note", findingId: "D2", author: "user", status: "draft", text: "My question" };
 		const app = new AuditApp({ terminal: { rows: 24 }, requestRender() {} }, parseReport(source), async (method, path) => {
 			calls.push([method, path]);
-			return { notes: [{ ...draft, status: method === "POST" ? "queued" : "draft" }] };
+			return { notes: [{ ...draft, status: method === "POST" ? "queued" : "draft" }], workspaceChanged: true };
 		});
 		assert.match(app.render(100).join("\n"), /1\/3[\s\S]*The job waits/);
 		app.handleInput("j");
 		assert.match(app.render(100).join("\n"), /2\/3[\s\S]*The budget applies/);
 		await app.refresh();
+		assert.match(app.render(100).join("\n"), /Git 檔案.*decision-audit-herdr refresh/);
 		app.handleInput("\x1b[13;5u");
 		assert.match(app.render(100).join("\n"), /Main \(this Pi\).*Enter/);
 		assert.deepEqual(calls, [["GET", "/notes"]]);

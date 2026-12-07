@@ -2,7 +2,11 @@
 
 [繁體中文](README.zh-TW.md)
 
-Run `/decision-audit [scope]` to audit choices made on your behalf. Pi writes a JSON report and opens it in a two-pane Herdr terminal tab, with the first finding already selected. Run `/decision-audit-herdr /absolute/path/to/report.json` to review an existing report. The bundled workflow is also available as `/skill:pi-decision-audit`; the distinct name avoids shadowing a separately installed `decision-audit` skill.
+- `/decision-audit-herdr`: create and open an audit if this Pi session has no available report; otherwise return to its last report. Herdr focuses the existing review tab when it is still connected, or reopens the same report if it was closed.
+- `/decision-audit-herdr refresh`: audit the current task again and open a new report without changing old notes.
+- `/decision-audit-herdr /absolute/path/to/report.json`: open an existing report without running an audit.
+
+When the Git workspace differs from when the report was first opened, the viewer displays a warning. It never reruns an audit just because files changed. The bundled skill is also available as `/skill:pi-decision-audit`.
 
 ## Review and send notes
 

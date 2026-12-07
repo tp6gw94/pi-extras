@@ -11,7 +11,7 @@ pi-extras requires `@earendil-works/pi-coding-agent` 1.3.0 or later and Node.js 
 | Extension | What it does | Docs |
 | --- | --- | --- |
 | `annotation` | Annotates the current Pi conversation in a terminal app. `/annotate-herdr` opens it in a Herdr tab, and `pi-annotate` runs it directly. | [README](extensions/annotation/README.md) |
-| `decision-audit` | Runs a bundled audit skill, opens the report in Herdr, and sends finding notes to the Pi that opened it. | [README](extensions/decision-audit/README.md) |
+| `decision-audit` | `/decision-audit-herdr` creates or reopens the current Pi session's audit in Herdr and sends finding notes back to that session. | [README](extensions/decision-audit/README.md) |
 | `hunk-herdr` | Opens this Pi's working diff in a new Herdr tab. In Hunk, Ctrl+Enter sends review notes to the launching Pi or to a background Pi thread. | [README](extensions/hunk-herdr/README.md) |
 | `hooks` | Formats each file after the agent writes it and lints changed files before the turn ends, from `.pi/hooks.json`. | [README](extensions/hooks/README.md) |
 | `inline-skills` | Lets you pick a skill with `/` in the middle of a prompt and sends its path along with the prompt. | [README](extensions/inline-skills/README.md) |

@@ -12,7 +12,7 @@ pi-extras 需要 `@earendil-works/pi-coding-agent` 1.3.0 以上與 Node.js 22。
 | --- | --- | --- |
 | `annotation` | 在終端機 App 標註目前的 Pi 對話。`/annotate-herdr` 會在 Herdr 分頁開啟，`pi-annotate` 可直接執行。 | [README](extensions/annotation/README.zh-TW.md) |
 | `hooks` | 依 `.pi/hooks.json`，在 agent 寫入檔案後格式化，並在回合結束前 lint 改過的檔案。 | [README](extensions/hooks/README.zh-TW.md) |
-| `decision-audit` | 執行內建稽核技能、在 Herdr 開啟報告，並將逐筆留言送回開啟報告的 Pi。 | [README](extensions/decision-audit/README.zh-TW.md) |
+| `decision-audit` | `/decision-audit-herdr` 在 Herdr 產出或重開目前 Pi 會話的報告，並把逐筆留言送回同一個會話。 | [README](extensions/decision-audit/README.zh-TW.md) |
 | `hunk-herdr` | 在 Herdr 新分頁開啟這個 Pi 的工作目錄差異。在 Hunk 按 Ctrl+Enter 可把審閱註記送給啟動它的 Pi，或送給背景 Pi 執行緒。 | [README](extensions/hunk-herdr/README.zh-TW.md) |
 | `inline-skills` | 在 prompt 中間用 `/` 選 skill，送出時附上 skill 的路徑。 | [README](extensions/inline-skills/README.md) |
 | `quota-resume` | 訂閱配額有明確重設時間時，在原 session 自動續跑一次；支援持久化等待與取消。 | [README](extensions/quota-resume/README.zh-TW.md) |
