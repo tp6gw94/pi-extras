@@ -17,9 +17,10 @@ export function parseReport(source) {
 	const unverified = array(report.unverified);
 	if (unverified.length) topics.push({ title: "未確認的事項", findings: unverified, unverified: true });
 	let index = 0;
-	return { scope, findings: topics.flatMap((topic) => topic.findings.map((finding) => ({
+	return { scope, findings: topics.flatMap((topic, topicIndex) => topic.findings.map((finding) => ({
 		id: `D${++index}`,
 		topic: topic.title,
+		topicIndex,
 		title: text(finding.title),
 		fields: [
 			topic.unverified ? ["缺少的證據", text(finding.missing)] : [finding.proposed ? "提案的影響" : "影響", text(finding.effect)],

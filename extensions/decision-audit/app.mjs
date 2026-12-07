@@ -27,16 +27,25 @@ export class AuditApp {
 		this.editor = new Editor(tui, editorTheme);
 		this.editor.onSubmit = (text) => { void this.saveDraft(text); };
 		this.rows = [];
-		let topic;
-		for (const finding of report.findings) {
-			if (finding.topic !== topic) this.rows.push({ topic: finding.topic });
+		this.topicStarts = [];
+		for (const [index, finding] of report.findings.entries()) {
+			if (finding.topicIndex !== report.findings[index - 1]?.topicIndex) {
+				this.rows.push({ topic: finding.topic });
+				this.topicStarts.push(index);
+			}
 			this.rows.push(finding);
-			topic = finding.topic;
 		}
 	}
 
 	get finding() { return this.report.findings[this.selected]; }
 	get threads() { return this.notes.filter((note) => note.findingId === this.finding?.id && !note.replyTo); }
+
+	selectFinding(index) {
+		if (index !== undefined && index !== this.selected) {
+			this.selected = index;
+			this.scroll = this.threadIndex = 0;
+		}
+	}
 
 	async refresh() {
 		if (!this.client || this.request || this.writing) return;
@@ -104,10 +113,12 @@ export class AuditApp {
 		} else if (data === "q" || key("escape")) this.finish();
 		else if (data === "j" || key("down") || data === "k" || key("up")) {
 			const delta = data === "j" || key("down") ? 1 : -1;
-			const next = Math.max(0, Math.min(this.report.findings.length - 1, this.selected + delta));
-			if (next !== this.selected) { this.selected = next; this.scroll = this.threadIndex = 0; }
-		} else if (data === "d" || key("pageDown")) this.scroll += this.pageSize;
-		else if (data === "u" || key("pageUp")) this.scroll -= this.pageSize;
+			this.selectFinding(Math.max(0, Math.min(this.report.findings.length - 1, this.selected + delta)));
+		} else if (key("d") || key("u")) {
+			const topic = this.topicStarts.findLastIndex((index) => index <= this.selected);
+			this.selectFinding(this.topicStarts[topic + (key("d") ? 1 : -1)]);
+		} else if (key("pageDown")) this.scroll += this.pageSize;
+		else if (key("pageUp")) this.scroll -= this.pageSize;
 		else if (key("tab") && this.threads.length) this.scroll = this.scroll >= this.notesTop ? 0 : this.notesTop;
 		else if ((data === "[" || data === "]") && this.threads.length) {
 			this.threadIndex = Math.min(this.threads.length - 1, Math.max(0, this.threadIndex + (data === "]" ? 1 : -1)));
@@ -135,11 +146,11 @@ export class AuditApp {
 		const left = Math.min(48, Math.floor(width / 3));
 		const right = width - left - 3;
 		const draftCount = this.notes.filter((note) => note.status === "draft").length;
-		const keyHint = this.client ? "j/k 下一筆／上一筆  d/u 捲動  c 留言  Ctrl+Enter 或 s 送出  q 離開" : "j/k 下一筆／上一筆  d/u 捲動  q 離開";
 		const status = this.offline ? "Main Pi 已離線。此分頁不會改送到其他 Pi。" : this.status;
-		const footer = this.confirm ? [`送出 ${draftCount} 則草稿 → Main (this Pi)？ Enter 確認 · Esc 取消`] : this.composer
+		const dialog = this.confirm ? [`送出 ${draftCount} 則草稿 → Main (this Pi)？ Enter 確認 · Esc 取消`] : this.composer
 			? [`${this.composer.findingId} ${this.composer.replyTo ? "回覆" : "留言"} · Enter 儲存草稿 · Esc 取消`, ...this.editor.render(width).slice(0, Math.floor(height / 2))]
-			: [keyHint, ...(this.workspaceChanged ? ["Git 檔案自開啟報告後已有變更。要重跑請用 /decision-audit-herdr refresh。"] : []), ...(status ? [clean(status)] : [])];
+			: undefined;
+		const footer = dialog ?? ["", ...(this.workspaceChanged ? ["Git 檔案自開啟報告後已有變更。要重跑請用 /decision-audit-herdr refresh。"] : []), ...(status ? [clean(status)] : [])];
 		const bodyHeight = height - 2 - footer.length;
 		this.pageSize = Math.max(1, bodyHeight - 1);
 		const currentRow = this.rows.indexOf(finding);
@@ -163,6 +174,11 @@ export class AuditApp {
 		this.notesTop = Math.min(this.notesRow, limit);
 		if (this.showNotes) { this.scroll = this.notesTop; this.showNotes = false; }
 		this.scroll = Math.max(0, Math.min(this.scroll, limit));
+		if (!dialog) {
+			const scrollHint = limit ? `PgUp/PgDn 捲右欄 ${this.scroll + 1}–${this.scroll + bodyHeight}/${detail.length}` : "右欄已完整顯示";
+			const actions = this.client ? "c 留言  Ctrl+Enter 或 s 送出  q 離開" : "q 離開";
+			footer[0] = `j/k 逐筆  d/u 跳主題  ${scrollHint}  ${actions}`;
+		}
 		const body = Array.from({ length: bodyHeight }, (_, index) => {
 			const row = this.rows[this.listTop + index];
 			const label = !row ? "" : row === finding ? bold(`> ${row.title.replace(/\s+/g, " ")}`)
