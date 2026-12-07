@@ -5,7 +5,7 @@ PI_BIN=$(cd "${1:?usage: scripts/acceptance.sh <pi bin dir> <git ref> [out dir]}
 REF=${2:?usage: scripts/acceptance.sh <pi bin dir> <git ref> [out dir]}
 OUT=${3:-/tmp/pi-extras-acceptance}
 SRC="git:github.com/tp6gw94/pi-extras@$REF"
-ALL=(annotation hooks hunk-herdr inline-skills quota-resume ralph resume-handoff rpc-subagents skill-name-normalizer ux)
+ALL=(annotation decision-audit hooks hunk-herdr inline-skills quota-resume ralph resume-handoff rpc-subagents skill-name-normalizer ux)
 T=$(mktemp -d /tmp/pi-extras-acc.XXXXXX)
 export HOME=$T/home PATH="$PI_BIN:$PATH"
 unset PI_CODING_AGENT_DIR

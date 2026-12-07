@@ -27,6 +27,7 @@ describe("package layout", () => {
 	it("has the expected extensions, each with an index.ts", () => {
 		assert.deepEqual(extensions, [
 			"annotation",
+			"decision-audit",
 			"hooks",
 			"hunk-herdr",
 			"inline-skills",
@@ -89,7 +90,8 @@ describe("package layout", () => {
 		assert.deepEqual(lock.packages[""].engines, { node: ">=22" });
 	});
 
-	it("keeps the skills that ralph and rpc-subagents find next to their index.ts", () => {
+	it("keeps extension-discovered skills next to their index.ts", () => {
+		assert.ok(existsSync(join(root, "extensions/decision-audit/skills/pi-decision-audit/SKILL.md")));
 		assert.ok(existsSync(join(root, "extensions/ralph/skills/ralph-completion/SKILL.md")));
 		assert.ok(existsSync(join(root, "extensions/rpc-subagents/skills/rpc-subagents/SKILL.md")));
 	});
