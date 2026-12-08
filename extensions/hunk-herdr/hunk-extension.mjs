@@ -36,6 +36,7 @@ function pendingNotes(review, sent, reserved) {
 		const parent = note.parentId ? notes.get(note.parentId) : undefined;
 		return [{
 			noteId: note.id,
+			threadKey: String(threadRoot(note, notes)),
 			body,
 			feedback: {
 				file: file.path,
@@ -237,6 +238,7 @@ export default function (hunk, options = {}) {
 		execFile(hunkExecutable, args, { maxBuffer: 16 * 1024 * 1024 }, (error, stdout) => (error ? reject(error) : resolve(stdout)));
 	}));
 	const sent = new Map();
+	const destinations = new Map();
 	const reserved = new Set();
 	const inFlight = new Set();
 	const queues = new Map();
@@ -254,6 +256,10 @@ export default function (hunk, options = {}) {
 		const pending = pendingNotes(review, sent, reserved);
 		if (!pending.length) return ctx.notify("No unsent user notes on the current diff");
 
+		const reportError = (error) => ctx.notify(
+			`Could not prepare the Pi handoff: ${error instanceof Error ? error.message : String(error)}`,
+			error instanceof HunkDeliveryUnconfirmed ? "warning" : "error",
+		);
 		sending = true;
 		try {
 			const origin = JSON.parse(await hunkCli(["session", "list", "--json"]))
@@ -262,45 +268,60 @@ export default function (hunk, options = {}) {
 				return ctx.notify("This Hunk window is not registered with a Git worktree. Notes were not sent.", "error");
 			}
 
-			const choice = (await ctx.dialogs.select({ title: "Send Hunk notes to Pi", options: [MAIN, BACKGROUND] })) ?? undefined;
-			if (!choice) return;
+			const routed = pending.map((note) => ({
+				note,
+				destination: inFlight.has(note.threadKey) ? BACKGROUND : destinations.get(note.threadKey),
+			}));
+			let choice;
+			if (routed.some(({ destination }) => !destination)) {
+				choice = await ctx.dialogs.select({ title: "Choose Pi for new Hunk threads", options: [MAIN, BACKGROUND] });
+				if (!choice) return;
+			}
 			const current = ctx.review.snapshot();
 			if (current?.generation !== review.generation || current.stateRevision !== review.stateRevision) {
 				return ctx.notify("The review changed. Run Send to Pi again.", "warning");
 			}
 
 			const reviewTitle = title;
-			const payload = pending.map(({ noteId, feedback }) => ({ noteId, ...feedback }));
-			const markSent = (group) => {
-				for (const note of group) sent.set(note.noteId, note.body);
-			};
-
-			if (choice === MAIN) {
-				const endpoint = process.env.HUNK_PI_ENDPOINT;
-				const sessionId = process.env.HUNK_PI_SESSION;
-				for (const note of pending) reserved.add(note.noteId);
-				try {
-					if (!endpoint || !sessionId) throw new Error("This Hunk window has no Pi endpoint. Reopen it with /hunk-herdr.");
-					await sendToMain({ endpoint, sessionId, prompt: mainPrompt({ title: reviewTitle, worktree: origin.repoRoot, sessionId: origin.sessionId, notes: payload, hunkExecutable }) });
-					markSent(pending);
-					ctx.notify("Sent to the launching Pi.");
-				} finally {
-					for (const note of pending) reserved.delete(note.noteId);
+			const payload = (group) => group.map(({ noteId, feedback }) => ({ noteId, ...feedback }));
+			const markSent = (group, destination) => {
+				for (const note of group) {
+					sent.set(note.noteId, note.body);
+					destinations.set(note.threadKey, destination);
 				}
-				return;
+			};
+			const mainNotes = [];
+			const threads = new Map();
+			for (const { note, destination } of routed) {
+				if ((destination ?? choice) === MAIN) {
+					mainNotes.push(note);
+				} else {
+					const group = threads.get(note.threadKey);
+					if (group) group.push(note);
+					else threads.set(note.threadKey, [note]);
+				}
 			}
 
+			if (mainNotes.length) {
+				const endpoint = process.env.HUNK_PI_ENDPOINT;
+				const sessionId = process.env.HUNK_PI_SESSION;
+				for (const note of mainNotes) reserved.add(note.noteId);
+				try {
+					if (!endpoint || !sessionId) throw new Error("This Hunk window has no Pi endpoint. Reopen it with /hunk-herdr.");
+					await sendToMain({ endpoint, sessionId, prompt: mainPrompt({ title: reviewTitle, worktree: origin.repoRoot, sessionId: origin.sessionId, notes: payload(mainNotes), hunkExecutable }) });
+					markSent(mainNotes, MAIN);
+					ctx.notify("Sent to the launching Pi.");
+				} catch (error) {
+					reportError(error);
+				} finally {
+					for (const note of mainNotes) reserved.delete(note.noteId);
+				}
+			}
+
+			if (!threads.size) return;
 			const launchArgv = process.env.HUNK_PI_ARGV;
 			if (!launchArgv) throw new Error("This Hunk window has no Pi launch command. Reopen it with /hunk-herdr.");
 			const piArgv = JSON.parse(launchArgv);
-			const notes = new Map(review.notes.map((note) => [note.id, note]));
-			const threads = new Map();
-			for (const note of pending) {
-				const key = String(threadRoot(notes.get(note.noteId), notes));
-				const group = threads.get(key);
-				if (group) group.push(note);
-				else threads.set(key, [note]);
-			}
 			let queued = 0;
 			let busy = false;
 			for (const [key, group] of threads) {
@@ -320,10 +341,10 @@ export default function (hunk, options = {}) {
 							piArgv,
 							worktree: root,
 							threadId,
-							prompt: backgroundPrompt({ title: reviewTitle, sessionId: origin.sessionId, worktree: root, notes: group.map(({ noteId, feedback }) => ({ noteId, ...feedback })) }),
+							prompt: backgroundPrompt({ title: reviewTitle, sessionId: origin.sessionId, worktree: root, notes: payload(group) }),
 							onAccepted: () => {
 								accepted = true;
-								markSent(group);
+								markSent(group, BACKGROUND);
 							},
 							spawnProcess,
 						});
@@ -355,10 +376,7 @@ export default function (hunk, options = {}) {
 			if (queued) ctx.notify(`Queued Pi handoffs for ${queued} ${queued === 1 ? "thread" : "threads"}.`);
 			if (busy) ctx.notify("Notes for busy background threads were not queued. Retry after the current handoff finishes.", "warning");
 		} catch (error) {
-			ctx.notify(
-				`Could not prepare the Pi handoff: ${error instanceof Error ? error.message : String(error)}`,
-				error instanceof HunkDeliveryUnconfirmed ? "warning" : "error",
-			);
+			reportError(error);
 		} finally {
 			sending = false;
 		}
