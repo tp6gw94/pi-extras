@@ -25,7 +25,7 @@ const review = {
 	notes: [
 		{ id: "root", fileKey: "f1", source: "user", resolution: "active", summary: "Why this?", anchor: {} },
 		{ id: "child", fileKey: "f1", parentId: "root", source: "user", resolution: "active", summary: "And this?", anchor: {} },
-		{ id: "agent", fileKey: "f1", source: "agent", resolution: "active", summary: "agent note", anchor: {} },
+		{ id: "agent", fileKey: "f1", parentId: "child", source: "agent", resolution: "active", summary: "agent note", anchor: {} },
 		{ id: "old", fileKey: "f1", source: "user", resolution: "resolved", summary: "done", anchor: {} },
 	],
 };
@@ -183,6 +183,32 @@ test("Send delivers the pending user notes to the launching runtime once", async
 	}
 });
 
+test("a reply to an Agent Note goes to the same Main session without choosing again", async (t) => {
+	const main = await listening(() => "accepted");
+	process.env.HUNK_PI_ENDPOINT = main.endpoint;
+	process.env.HUNK_PI_SESSION = "session-a";
+	t.after(async () => {
+		delete process.env.HUNK_PI_ENDPOINT;
+		delete process.env.HUNK_PI_SESSION;
+		await main.close();
+	});
+	const { run, piCalls } = harness([MAIN]);
+	await run();
+	await run({
+		...review,
+		stateRevision: 2,
+		notes: [
+			...review.notes,
+			{ ...review.notes[1], id: "reply", parentId: "agent", summary: "Please clarify" },
+		],
+	});
+	assert.deepEqual(main.requests.map(({ sessionId }) => sessionId), ["session-a", "session-a"]);
+	const { prompt } = main.requests[1];
+	const { notes } = JSON.parse(prompt.slice(prompt.lastIndexOf("\n\n")));
+	assert.deepEqual(notes, [{ noteId: "reply", file: "src/a.ts", comment: "Please clarify", replyingTo: "agent note" }]);
+	assert.deepEqual(piCalls(), []);
+});
+
 test("Main refuses a frame enlarged by JSON escaping before connecting", async (t) => {
 	const main = await listening(() => "accepted");
 	let connections = 0;
@@ -277,6 +303,37 @@ test("an explicit Main retry gives the same notes a new delivery ID", async () =
 		delete process.env.HUNK_PI_SESSION;
 		await main.close();
 	}
+});
+
+test("choosing Background for a new thread does not redirect a Main reply in the same send", async (t) => {
+	const main = await listening(() => "accepted");
+	await stateHome();
+	process.env.HUNK_PI_ENDPOINT = main.endpoint;
+	process.env.HUNK_PI_SESSION = "session-a";
+	t.after(async () => {
+		delete process.env.HUNK_PI_ENDPOINT;
+		delete process.env.HUNK_PI_SESSION;
+		delete process.env.XDG_STATE_HOME;
+		await main.close();
+	});
+	const { run, notifications, piCalls } = harness([MAIN, BACKGROUND]);
+	await run();
+	await run({
+		...review,
+		stateRevision: 2,
+		notes: [
+			...review.notes,
+			{ ...review.notes[1], id: "reply", summary: "Main follow-up" },
+			{ ...review.notes[0], id: "fresh", summary: "New thread" },
+		],
+	});
+	await settled(notifications, "posted a reply");
+	assert.equal(main.requests.length, 2);
+	assert.match(main.requests[1].prompt, /Main follow-up/);
+	assert.doesNotMatch(main.requests[1].prompt, /New thread/);
+	assert.equal(piCalls().length, 1);
+	assert.match(piCalls()[0].child.stdin.written, /New thread/);
+	assert.doesNotMatch(piCalls()[0].child.stdin.written, /Main follow-up/);
 });
 
 test("Background reuses one isolated conversation per root and never contacts a Pi endpoint", async () => {
@@ -469,12 +526,12 @@ process.stdout.write(turnEvents(readFileSync(0, "utf8")) + '{"type":');
 	assert.deepEqual(replyCalls(), []);
 });
 
-test("a new reply to a busy Background thread is not queued and can be retried", async () => {
+test("a new reply to a busy Background thread can be retried without choosing again", async () => {
 	await stateHome();
 	try {
 		let release!: () => void;
 		const blocked = new Promise<void>((resolve) => { release = resolve; });
-		const { run, notifications, piCalls } = harness([BACKGROUND, BACKGROUND, BACKGROUND], {
+		const { run, notifications, piCalls } = harness([BACKGROUND], {
 			piEvents: async (prompt) => {
 				await blocked;
 				return turnEvents(prompt);
@@ -490,10 +547,14 @@ test("a new reply to a busy Background thread is not queued and can be retried",
 		release();
 		assert.ok(notifications.some(([message]) => /busy.*not queued.*retry/i.test(message)));
 		await settled(notifications, "posted a reply");
+		const { args } = piCalls()[0];
+		const sessionFile = join(args[args.indexOf("--session-dir") + 1], "thread.jsonl");
+		await writeFile(sessionFile, "{}\n");
 		notifications.length = 0;
 		await run(updated);
 		await settled(notifications, "posted a reply");
 		assert.equal(piCalls().length, 2);
+		assert.deepEqual(piCalls()[1].args.slice(-2), ["--session", sessionFile]);
 		assert.match(piCalls()[1].child.stdin.written, /New reply/);
 		assert.doesNotMatch(piCalls()[1].child.stdin.written, /And this\?/);
 	} finally {

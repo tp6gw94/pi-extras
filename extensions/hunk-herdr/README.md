@@ -14,16 +14,18 @@ The tab also gets the only capability that can reach this Pi session. The socket
 
 ## Send notes to Pi
 
-In the Hunk tab, press Ctrl+Enter. Choose one destination:
+Press Ctrl+Enter in Hunk. If the batch includes new threads, choose where to send them:
 
-- **Main (this Pi)** sends every unsent user note as one follow-up to the Pi session that opened the tab. It never guesses from focus or working directory.
-- **New Pi (background thread)** starts Pi outside this conversation, in the reviewed worktree, grouped by the note's root thread. It keeps one background conversation per thread and posts an optional Agent Note reply back into that thread.
+- **Main (this Pi)** sends one follow-up to the Pi session that opened the tab.
+- **New Pi (background thread)** starts a separate Pi session in the reviewed worktree for each thread. Pi can post an Agent Note reply in Hunk.
+
+After Pi accepts a thread's notes, replies in the same Hunk window go to that Pi session. The picker only applies to new threads in the batch.
 
 Background reuses the launching Pi's Node executable and CLI entry point. It does not need `pi` or `node` on the Herdr Desktop login shell's PATH.
 
-If Main reports that Pi is offline or that the session no longer matches, the notes were not sent and you can choose either destination again. Main never redirects to another Pi. If the tab finishes opening after the original Pi session ends, Main is unavailable but you can still choose Background.
+If the original Pi session is offline or no longer matches, Main leaves its notes pending. You can choose another destination only for threads Pi hasn't accepted before.
 
-Main confirms delivery only when the launching Pi starts processing the exact follow-up as a user message. If Pi is busy and the follow-up is still queued when the wait ends, Main cannot confirm it. The notes remain selectable in Hunk, but the follow-up may still run. Check the original Pi before retrying either destination to avoid duplicate work.
+Main confirms delivery only when the launching Pi starts processing the exact follow-up as a user message. If Pi is busy and the follow-up is still queued when the wait ends, Main cannot confirm it. Hunk leaves the notes pending, but Pi may still process the follow-up. Check the original Pi before retrying.
 
 The Hunk window disables the `send-to-pi` extension only for itself, so the old picker cannot send the same notes twice.
 
