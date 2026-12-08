@@ -36,7 +36,7 @@ function pendingNotes(review, sent, reserved) {
 		const parent = note.parentId ? notes.get(note.parentId) : undefined;
 		return [{
 			noteId: note.id,
-			threadKey: String(threadRoot(note, notes)),
+			threadKey: threadRoot(note, notes),
 			body,
 			feedback: {
 				file: file.path,
@@ -238,7 +238,7 @@ export default function (hunk, options = {}) {
 		execFile(hunkExecutable, args, { maxBuffer: 16 * 1024 * 1024 }, (error, stdout) => (error ? reject(error) : resolve(stdout)));
 	}));
 	const sent = new Map();
-	const destinations = new Map();
+	const threadDestinations = new Map();
 	const reserved = new Set();
 	const inFlight = new Set();
 	const queues = new Map();
@@ -270,12 +270,12 @@ export default function (hunk, options = {}) {
 
 			const routed = pending.map((note) => ({
 				note,
-				destination: inFlight.has(note.threadKey) ? BACKGROUND : destinations.get(note.threadKey),
+				destination: threadDestinations.get(note.threadKey) ?? (inFlight.has(note.threadKey) ? BACKGROUND : undefined),
 			}));
-			let choice;
+			let newThreadDestination;
 			if (routed.some(({ destination }) => !destination)) {
-				choice = await ctx.dialogs.select({ title: "Choose Pi for new Hunk threads", options: [MAIN, BACKGROUND] });
-				if (!choice) return;
+				newThreadDestination = await ctx.dialogs.select({ title: "Choose Pi for new Hunk threads", options: [MAIN, BACKGROUND] });
+				if (!newThreadDestination) return;
 			}
 			const current = ctx.review.snapshot();
 			if (current?.generation !== review.generation || current.stateRevision !== review.stateRevision) {
@@ -287,25 +287,24 @@ export default function (hunk, options = {}) {
 			const markSent = (group, destination) => {
 				for (const note of group) {
 					sent.set(note.noteId, note.body);
-					destinations.set(note.threadKey, destination);
+					threadDestinations.set(note.threadKey, destination);
 				}
 			};
 			const mainNotes = [];
-			const threads = new Map();
+			const backgroundThreads = new Map();
 			for (const { note, destination } of routed) {
-				if ((destination ?? choice) === MAIN) {
+				if ((destination ?? newThreadDestination) === MAIN) {
 					mainNotes.push(note);
-				} else {
-					const group = threads.get(note.threadKey);
-					if (group) group.push(note);
-					else threads.set(note.threadKey, [note]);
+					continue;
 				}
+				const group = backgroundThreads.get(note.threadKey);
+				if (group) group.push(note);
+				else backgroundThreads.set(note.threadKey, [note]);
 			}
 
 			if (mainNotes.length) {
 				const endpoint = process.env.HUNK_PI_ENDPOINT;
 				const sessionId = process.env.HUNK_PI_SESSION;
-				for (const note of mainNotes) reserved.add(note.noteId);
 				try {
 					if (!endpoint || !sessionId) throw new Error("This Hunk window has no Pi endpoint. Reopen it with /hunk-herdr.");
 					await sendToMain({ endpoint, sessionId, prompt: mainPrompt({ title: reviewTitle, worktree: origin.repoRoot, sessionId: origin.sessionId, notes: payload(mainNotes), hunkExecutable }) });
@@ -313,18 +312,16 @@ export default function (hunk, options = {}) {
 					ctx.notify("Sent to the launching Pi.");
 				} catch (error) {
 					reportError(error);
-				} finally {
-					for (const note of mainNotes) reserved.delete(note.noteId);
 				}
 			}
 
-			if (!threads.size) return;
+			if (!backgroundThreads.size) return;
 			const launchArgv = process.env.HUNK_PI_ARGV;
 			if (!launchArgv) throw new Error("This Hunk window has no Pi launch command. Reopen it with /hunk-herdr.");
 			const piArgv = JSON.parse(launchArgv);
 			let queued = 0;
 			let busy = false;
-			for (const [key, group] of threads) {
+			for (const [key, group] of backgroundThreads) {
 				if (inFlight.has(key)) {
 					busy = true;
 					continue;

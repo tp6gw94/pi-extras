@@ -25,7 +25,7 @@ const review = {
 	notes: [
 		{ id: "root", fileKey: "f1", source: "user", resolution: "active", summary: "Why this?", anchor: {} },
 		{ id: "child", fileKey: "f1", parentId: "root", source: "user", resolution: "active", summary: "And this?", anchor: {} },
-		{ id: "agent", fileKey: "f1", source: "agent", resolution: "active", summary: "agent note", anchor: {} },
+		{ id: "agent", fileKey: "f1", parentId: "child", source: "agent", resolution: "active", summary: "agent note", anchor: {} },
 		{ id: "old", fileKey: "f1", source: "user", resolution: "resolved", summary: "done", anchor: {} },
 	],
 };
@@ -198,14 +198,14 @@ test("a reply to an Agent Note goes to the same Main session without choosing ag
 		...review,
 		stateRevision: 2,
 		notes: [
-			...review.notes.map((note) => note.id === "agent" ? { ...note, parentId: "child" } : note),
+			...review.notes,
 			{ ...review.notes[1], id: "reply", parentId: "agent", summary: "Please clarify" },
 		],
 	});
 	assert.deepEqual(main.requests.map(({ sessionId }) => sessionId), ["session-a", "session-a"]);
-	const { notes } = JSON.parse(main.requests[1].prompt.split("\n\n").at(-1)!);
-	assert.deepEqual(notes.map(({ noteId }: { noteId: string }) => noteId), ["reply"]);
-	assert.equal(notes[0].replyingTo, "agent note");
+	const { prompt } = main.requests[1];
+	const { notes } = JSON.parse(prompt.slice(prompt.lastIndexOf("\n\n")));
+	assert.deepEqual(notes, [{ noteId: "reply", file: "src/a.ts", comment: "Please clarify", replyingTo: "agent note" }]);
 	assert.deepEqual(piCalls(), []);
 });
 
@@ -547,11 +547,14 @@ test("a new reply to a busy Background thread can be retried without choosing ag
 		release();
 		assert.ok(notifications.some(([message]) => /busy.*not queued.*retry/i.test(message)));
 		await settled(notifications, "posted a reply");
+		const { args } = piCalls()[0];
+		const sessionFile = join(args[args.indexOf("--session-dir") + 1], "thread.jsonl");
+		await writeFile(sessionFile, "{}\n");
 		notifications.length = 0;
 		await run(updated);
 		await settled(notifications, "posted a reply");
 		assert.equal(piCalls().length, 2);
-		assert.deepEqual(piCalls()[1].args, piCalls()[0].args);
+		assert.deepEqual(piCalls()[1].args.slice(-2), ["--session", sessionFile]);
 		assert.match(piCalls()[1].child.stdin.written, /New reply/);
 		assert.doesNotMatch(piCalls()[1].child.stdin.written, /And this\?/);
 	} finally {

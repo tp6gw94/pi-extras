@@ -14,18 +14,18 @@
 
 ## 把註記送給 Pi
 
-在 Hunk 分頁按 Ctrl+Enter。還沒送過的留言串需要選擇目的地：
+在 Hunk 按 Ctrl+Enter。如果這批註記包含新留言串，請選擇目的地：
 
-- **Main (this Pi)** 會把要送給 Main 的註記合併成一則 follow-up，送給開啟這個分頁的 Pi session。它不會從焦點或工作目錄推測對象。
-- **New Pi (background thread)** 會在審閱中的 worktree、於這個對話之外啟動 Pi，並依註記的根留言分組。每個根留言保留一個背景對話，可選擇把 Agent Note 回覆貼回該留言串。
+- **Main (this Pi)** 把註記合併成一則訊息，送給開啟分頁的 Pi session。
+- **New Pi (background thread)** 在審閱中的 worktree 為每串留言啟動獨立的 Pi session。Pi 可以在 Hunk 貼回 Agent Note。
 
-同一個 Hunk 視窗內，留言串成功送達後，後續回覆會直接送到同一個 Pi session。若同一批註記也包含新留言串，這次選的目的地只套用到新留言串。
+Pi 收到某串留言的註記後，同一個 Hunk 視窗裡的後續回覆會送回原本的 Pi session。選單只影響這批註記裡的新留言串。
 
 Background 會沿用原本 Pi 的 Node 執行檔與 CLI 入口，不需要在 Herdr Desktop 登入 shell 的 PATH 上找到 `pi` 或 `node`。
 
-如果 Main 回報 Pi 已離線或 session 不符，代表這批註記未送出。還沒送達過的留言串可以重選目的地；已送達過的留言串不會改送另一個 Pi。
+如果原本的 Pi 已離線或 session 不符，要送給 Main 的註記會留在待送出。只有尚未送達的留言串可以重選目的地。
 
-Main 只在原本的 Pi 開始處理完全相符的 follow-up 使用者訊息後確認送達。如果 Pi 忙碌，等待結束時訊息仍在佇列，Main 就無法確認。Hunk 仍會保留這些未確認的註記，但該訊息之後仍可能執行。重試前，請先檢查原本的 Pi，避免重複處理。
+Main 只在原本的 Pi 開始處理完全相符的 follow-up 使用者訊息後確認送達。如果 Pi 忙碌，等待結束時訊息仍在佇列，Main 就無法確認。Hunk 會把註記保留為待送出，但 Pi 仍可能處理這則訊息。重試前請先檢查原本的 Pi。
 
 這個 Hunk 視窗只會停用 `send-to-pi` 這個 extension，因此舊的挑選器不會重複送出同一批註記。
 
