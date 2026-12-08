@@ -12,6 +12,7 @@ import {
 	safeText,
 	sourceName,
 } from "./source.mjs";
+import { deliverableNotes, sendRequest } from "../herdr-mod/model.js";
 import { markdownTextLines, plainRow } from "./markdown.mjs";
 
 const ESC = "\u001b[";
@@ -23,6 +24,7 @@ const errorPaint = (text) => paint("31", text);
 const success = (text) => paint("32", text);
 const selected = (text) => paint("7", text);
 const warning = (text) => paint("33", text);
+const inlineNoteLabels = { pending: "Pending", thread: "You", sent: "Sent", appended: "In editor", agent: "Pi" };
 
 const selectTheme = {
 	selectedPrefix: (text) => accent(text),
@@ -126,6 +128,9 @@ export class AnnotationApp {
 		this.flatEntriesCache = undefined;
 		this.visualCache = undefined;
 		this.notes = [];
+		this.inlineNotes = [];
+		this.inlineNoteKey = "[]";
+		this.showAgentNotes = true;
 		this.expandedTools = new Set();
 		this.itemIndex = 0;
 		this.lineIndex = 0;
@@ -153,7 +158,7 @@ export class AnnotationApp {
 		this.editor.onSubmit = (text) => {
 			if (!this.draft) return;
 			if (this.draft.mode === "reply") void this.sendReply(text);
-			else void this.saveDraft(false, text);
+			else void this.saveDraft(text);
 		};
 	}
 
@@ -256,7 +261,7 @@ export class AnnotationApp {
 		this.draft = undefined;
 		this.visualStart = undefined;
 		this.items = [];
-		this.notes = [];
+		this.applyNotes([], true);
 		this.expandedTools.clear();
 		this.itemIndex = 0;
 		this.lineIndex = 0;
@@ -272,7 +277,7 @@ export class AnnotationApp {
 			this.applySnapshot(snapshot, true);
 			this.applyNotes(review.notes, true);
 			this.connected = true;
-			this.setStatus(`Connected to ${sourceName(source)} · ${safeText(source.cwd)}`);
+			this.setStatus("");
 			this.startPollTimer();
 			this.startSourceTimer();
 		} catch (error) {
@@ -316,7 +321,7 @@ export class AnnotationApp {
 			this.applySnapshot(snapshot, true);
 			this.applyNotes(review.notes, true);
 			this.connected = true;
-			this.setStatus(`Connected to ${sourceName(next)} · ${safeText(next.cwd)}`);
+			this.setStatus("Reconnected.");
 			this.startPollTimer();
 		} catch (error) {
 			if (generation !== this.generation) return;
@@ -371,6 +376,30 @@ export class AnnotationApp {
 			this.noteIndex = found >= 0 ? found : Math.max(0, Math.min(this.noteIndex, this.notes.length - 1));
 			if (found < 0) this.resetNoteScroll();
 		}
+		this.updateInlineNotes();
+	}
+
+	updateInlineNotes() {
+		const inline = this.notes.flatMap((note) => {
+			if (!note.anchor || (note.status === "agent" && !this.showAgentNotes)) return [];
+			const label = inlineNoteLabels[note.status];
+			const turn = note.status === "thread" ? note.turns.at(-1) : undefined;
+			const answer = turn?.status === "running"
+				? turn.receiptUnconfirmed ? "receipt unconfirmed, still waiting…" : "thinking…"
+				: turn && clipPlain(turn.status === "completed" ? turn.reply : turn.error, 100);
+			return [{ id: note.id, anchor: note.anchor, label, preview: clipPlain(note.text, 100), answer }];
+		});
+		const key = JSON.stringify(inline);
+		if (key === this.inlineNoteKey) return;
+		this.inlineNoteKey = key;
+		this.inlineNotes = inline;
+		const previous = this.visualCache;
+		if (previous?.items === this.items) {
+			const keepSelectionVisible = this.selectionVisible(previous, this.transcriptViewport);
+			const layout = this.visualRows(previous.width);
+			this.remapScroll(previous, layout);
+			if (keepSelectionVisible) this.restoreSelectionVisibility(layout, this.transcriptViewport);
+		}
 	}
 
 	async poll() {
@@ -415,10 +444,27 @@ export class AnnotationApp {
 
 	visualRows(width = this.transcriptWidth || this.tui.terminal.columns || 80) {
 		const entries = this.flatEntries();
-		if (this.visualCache?.entries === entries && this.visualCache.width === width) return this.visualCache;
+		if (this.visualCache?.entries === entries && this.visualCache.width === width && this.visualCache.inlineNotes === this.inlineNotes) return this.visualCache;
 		if (this.visualCache?.entries !== entries) this.readingAnchor = undefined;
+		const notesByEntry = new Map();
+		if (this.inlineNotes.length) {
+			const indices = new Map(this.items.map((item, index) => [item.id, index]));
+			for (const note of this.inlineNotes) {
+				const { itemId, start, end, sourceText, quote } = note.anchor;
+				const itemIndex = indices.get(itemId);
+				const item = this.items[itemIndex];
+				if (!item || item.text.slice(start, end) !== (sourceText ?? quote)) continue;
+				const firstEntry = this.flatEntriesCache.starts[itemIndex];
+				const index = this.collapsed(item) ? firstEntry : firstEntry + item.text.slice(0, start).split("\n").length;
+				const group = notesByEntry.get(index);
+				if (group) group.push(note);
+				else notesByEntry.set(index, [note]);
+			}
+			for (const group of notesByEntry.values()) group.sort((left, right) => left.anchor.start - right.anchor.start);
+		}
 		const rows = [];
 		const starts = [];
+		const ends = [];
 		let numberWidth = 4;
 		for (const entry of entries) if (entry.type === "line") numberWidth = Math.max(numberWidth, String(entry.lineIndex + 1).length + 2);
 		const contentWidth = Math.max(1, width - numberWidth);
@@ -435,30 +481,33 @@ export class AnnotationApp {
 					}
 					fragmentsByLine = wrappedItem.fragmentsByLine;
 				}
-				continue;
-			}
-			let fragments = fragmentsByLine[entry.lineIndex];
-			if (!fragments) {
-				let text;
-				if (entry.item.kind === "tool") {
-					text = plainRow(entry.text);
-				} else {
-					let lines = this.markdownLines.get(entry.item);
-					if (!lines) {
-						lines = markdownTextLines(entry.item.text);
-						this.markdownLines.set(entry.item, lines);
+			} else {
+				let fragments = fragmentsByLine[entry.lineIndex];
+				if (!fragments) {
+					let text;
+					if (entry.item.kind === "tool") {
+						text = plainRow(entry.text);
+					} else {
+						let lines = this.markdownLines.get(entry.item);
+						if (!lines) {
+							lines = markdownTextLines(entry.item.text);
+							this.markdownLines.set(entry.item, lines);
+						}
+						text = lines[entry.lineIndex];
 					}
-					text = lines[entry.lineIndex];
+					fragments = wrapTextWithAnsi(text, contentWidth);
+					fragmentsByLine[entry.lineIndex] = fragments;
 				}
-				fragments = wrapTextWithAnsi(text, contentWidth);
-				fragmentsByLine[entry.lineIndex] = fragments;
+				for (const [fragmentIndex, text] of fragments.entries()) rows.push({ entryIndex, fragmentIndex, text });
 			}
-			for (const [fragmentIndex, fragment] of fragments.entries()) {
-				rows.push({ entryIndex, fragmentIndex, text: fragment });
+			ends.push(rows.length);
+			for (const note of notesByEntry.get(entryIndex) ?? []) {
+				rows.push({ entryIndex, note });
+				if (note.answer) rows.push({ entryIndex, note, answer: true });
 			}
 		}
 		starts.push(rows.length);
-		this.visualCache = { items: this.items, entries, width, rows, starts, numberWidth };
+		this.visualCache = { items: this.items, entries, width, rows, starts, ends, numberWidth, notesByEntry, inlineNotes: this.inlineNotes };
 		return this.visualCache;
 	}
 
@@ -467,12 +516,17 @@ export class AnnotationApp {
 		this.scroll = scroll;
 	}
 
-	remapScroll(previousLayout, { entries, starts, rows, width }) {
+	remapScroll(previousLayout, { entries, starts, ends, rows, width }) {
 		const row = previousLayout.rows[this.scroll];
 		if (!row) return;
 		const { item, lineIndex } = previousLayout.entries[row.entryIndex];
 		const index = entries.findIndex((entry) => entry.item.id === item.id && entry.lineIndex === lineIndex);
 		if (index < 0) return;
+		if (row.note) {
+			const next = rows.slice(ends[index], starts[index + 1]).findIndex(({ note, answer }) => note.id === row.note.id && answer === row.answer);
+			this.setScroll(next < 0 ? starts[index] : ends[index] + next);
+			return;
+		}
 		if (width !== previousLayout.width && entries === previousLayout.entries && row.fragmentIndex !== undefined) {
 			const anchor = this.readingAnchor;
 			this.readingAnchor = undefined;
@@ -484,7 +538,7 @@ export class AnnotationApp {
 				}
 			}
 			let end = 0;
-			for (let i = starts[index]; i < starts[index + 1]; i++) {
+			for (let i = starts[index]; i < ends[index]; i++) {
 				end += readingLength(rows[i].text);
 				if (offset >= end) continue;
 				this.setScroll(i);
@@ -492,7 +546,7 @@ export class AnnotationApp {
 				return;
 			}
 		}
-		this.setScroll(Math.min(starts[index] + (row.fragmentIndex ?? 0), starts[index + 1] - 1));
+		this.setScroll(Math.min(starts[index] + (row.fragmentIndex ?? 0), ends[index] - 1));
 	}
 
 	selectedGlobalLine() {
@@ -501,19 +555,19 @@ export class AnnotationApp {
 		return start === undefined ? 0 : start + this.lineIndex + 1;
 	}
 
-	selectionVisible({ starts }, height) {
+	selectionVisible({ starts, ends }, height) {
 		const line = this.selectedGlobalLine();
-		return starts[line] < this.scroll + height && starts[line + 1] > this.scroll;
+		return starts[line] < this.scroll + height && ends[line] > this.scroll;
 	}
 
 	restoreSelectionVisibility(layout, height) {
 		if (!this.selectionVisible(layout, height)) this.revealSelection(layout, height);
 	}
 
-	revealSelection({ starts }, height) {
+	revealSelection({ starts, ends }, height) {
 		const line = this.selectedGlobalLine();
 		const start = starts[line];
-		const end = starts[line + 1];
+		const end = ends[line];
 		if (end === undefined) return;
 		const bottom = this.scroll + height;
 		if (end - start > height) {
@@ -560,10 +614,10 @@ export class AnnotationApp {
 		this.ensureSelection();
 	}
 
-	halfPage(direction) {
+	scrollPage(direction, half = false) {
 		const { rows } = this.visualRows();
 		const height = Math.max(1, this.transcriptViewport);
-		const page = Math.max(1, Math.floor(height / 2));
+		const page = half ? Math.max(1, Math.floor(height / 2)) : height;
 		const maxScroll = Math.max(0, rows.length - height);
 		this.setScroll(Math.max(0, Math.min(maxScroll, this.scroll + direction * page)));
 	}
@@ -587,6 +641,36 @@ export class AnnotationApp {
 		return this.notes[this.noteIndex];
 	}
 
+	activeNote() {
+		if (this.focus === "notes") return this.selectedNote();
+		const group = this.visualRows().notesByEntry.get(this.selectedGlobalLine());
+		if (!group) return undefined;
+		const selected = this.selectedNote();
+		return group.some(({ id }) => id === selected?.id) ? selected : this.notes.find(({ id }) => id === group[0].id);
+	}
+
+	jumpToNote(delta) {
+		if (this.focus === "notes") {
+			this.moveNote(delta);
+			this.tui.requestRender();
+			return;
+		}
+		const { notesByEntry } = this.visualRows();
+		const ordered = [...notesByEntry].sort(([left], [right]) => left - right)
+			.flatMap(([line, notes]) => notes.map(({ id }) => ({ line, id })));
+		const active = this.activeNote();
+		const current = this.selectedGlobalLine();
+		const at = ordered.findIndex(({ id }) => id === active?.id);
+		const next = at >= 0 ? ordered[at + delta]
+			: delta > 0 ? ordered.find(({ line }) => line > current) : ordered.findLast(({ line }) => line < current);
+		if (!next) return;
+		const index = this.notes.findIndex(({ id }) => id === next.id);
+		this.selectNote(index);
+		this.visualStart = undefined;
+		this.revealInlineNote(this.notes[index]);
+		this.tui.requestRender();
+	}
+
 	pendingNotes() {
 		return this.notes.filter((note) => note.status === "pending");
 	}
@@ -603,6 +687,31 @@ export class AnnotationApp {
 		return lineAnchor(item, start, end);
 	}
 
+	focusNoteAnchor(note) {
+		if (!note.anchor) return;
+		const index = this.items.findIndex(({ id }) => id === note.anchor.itemId);
+		if (index < 0) return;
+		this.itemIndex = index;
+		const item = this.items[index];
+		if (this.collapsed(item)) {
+			this.expandedTools.add(item.id);
+			this.flatEntriesCache = undefined;
+		}
+		this.lineIndex = item.text.slice(0, note.anchor.start).split("\n").length - 1;
+		this.ensureSelection();
+	}
+
+	revealInlineNote(note) {
+		if (!note.anchor) return;
+		this.focusNoteAnchor(note);
+		const { rows, starts, ends } = this.visualRows();
+		const line = this.selectedGlobalLine();
+		const preview = rows.slice(ends[line], starts[line + 1]).findIndex((row) => row.note.id === note.id);
+		if (preview < 0) return;
+		const offset = ends[line] + preview - this.transcriptViewport + 1;
+		this.setScroll(Math.max(this.scroll, Math.min(offset, ends[line] - 1)));
+	}
+
 	openDraft(note) {
 		if (!note) {
 			const item = this.items[this.itemIndex];
@@ -616,19 +725,7 @@ export class AnnotationApp {
 			this.setStatus("Select a non-empty transcript line or range.", true);
 			return;
 		}
-		if (note?.anchor?.itemId) {
-			const itemIndex = this.items.findIndex((item) => item.id === note.anchor.itemId);
-			if (itemIndex >= 0) {
-				this.itemIndex = itemIndex;
-				const item = this.items[itemIndex];
-				if (this.collapsed(item)) {
-					this.expandedTools.add(item.id);
-					this.flatEntriesCache = undefined;
-				}
-				this.lineIndex = item.text.slice(0, note.anchor.start).split("\n").length - 1;
-				this.ensureSelection();
-			}
-		}
+		if (note) this.focusNoteAnchor(note);
 		this.persistedAnchor = anchor ?? undefined;
 		this.draft = {
 			mode: "note",
@@ -641,8 +738,7 @@ export class AnnotationApp {
 		this.editor.focused = true;
 		this.picker = undefined;
 		this.visualStart = undefined;
-		const where = anchor ? `anchored at line ${this.lineIndex + 1}` : "kept without an anchor";
-		this.setStatus(`Draft ${where}. Enter saves; nothing is sent.`);
+		this.setStatus("");
 	}
 
 	openReply(note) {
@@ -654,11 +750,12 @@ export class AnnotationApp {
 			this.setStatus("Pi is still answering that thread.", true);
 			return;
 		}
-		this.draft = { mode: "reply", noteId: note.id, requestId: randomUUID(), anchor: note.anchor };
+		this.selectNote(this.notes.indexOf(note));
+		this.draft = { mode: "reply", noteId: note.id, requestId: randomUUID(), anchor: note.anchor, destination: noteDestination(note) };
 		this.editor.setText("");
 		this.editor.focused = true;
 		this.picker = undefined;
-		this.setStatus(`Reply to ${noteDestination(note)} · no destination picker.`);
+		this.setStatus("");
 	}
 
 	closeComposer() {
@@ -668,7 +765,7 @@ export class AnnotationApp {
 		this.setStatus(this.persistedAnchor ? `Anchor kept at ${shortId(this.persistedAnchor.itemId)}:${this.persistedAnchor.start}.` : "Composer closed.");
 	}
 
-	async saveDraft(openPicker = false, submitted) {
+	async saveDraft(submitted) {
 		if (!this.draft || this.draft.mode !== "note") return;
 		const text = (submitted ?? this.editor.getExpandedText()).trim();
 		if (!this.connected) {
@@ -698,12 +795,8 @@ export class AnnotationApp {
 			this.editor.focused = false;
 			const index = this.notes.findIndex((note) => note.id === saved);
 			this.selectNote(index);
-			this.focus = "notes";
+			if (index >= 0 && this.focus === "transcript") this.revealInlineNote(this.notes[index]);
 			this.setStatus("Note saved. Nothing was sent.");
-			if (openPicker) {
-				const note = this.notes.find((candidate) => candidate.id === saved);
-				if (note) this.openDestination(note);
-			}
 		}, true).then((ok) => {
 			if (!ok) this.editor.setText(text);
 		});
@@ -730,7 +823,6 @@ export class AnnotationApp {
 			this.editor.focused = false;
 			const index = this.notes.findIndex((note) => note.id === noteId);
 			this.selectNote(index);
-			this.focus = "notes";
 			this.setStatus("Reply sent. Waiting for Pi…");
 		}, true).then((ok) => {
 			if (!ok) this.editor.setText(text);
@@ -802,6 +894,25 @@ export class AnnotationApp {
 		});
 	}
 
+	async sendPending() {
+		if (!this.connected) {
+			this.setStatus("Connect to the source Pi before sending notes.", true);
+			return;
+		}
+		const notes = deliverableNotes(this.notes, this.items);
+		const skipped = this.pendingNotes().length - notes.length;
+		const request = sendRequest(new Map(notes.map(({ id, version }) => [id, version])), "", randomUUID());
+		if (!request) {
+			this.setStatus(skipped ? "No pending notes match the current transcript." : "No pending notes to send.", true);
+			return;
+		}
+		await this.runAction(request, (response) => {
+			this.applyNotes(response.notes);
+			const stale = skipped ? ` ${skipped} stale note${skipped === 1 ? "" : "s"} left pending.` : "";
+			this.setStatus(`Sent ${notes.length} note${notes.length === 1 ? "" : "s"} to Original.${stale}`);
+		});
+	}
+
 	async appendPending() {
 		const pending = this.pendingNotes();
 		if (pending.length === 0) {
@@ -842,9 +953,12 @@ export class AnnotationApp {
 				this.closeComposer();
 				return;
 			}
-			if (matchesKey(data, "ctrl+s")) {
-				if (this.draft.mode === "reply") void this.sendReply();
-				else void this.saveDraft(true);
+			if (matchesKey(data, "ctrl+s") && this.draft.mode === "note") {
+				void this.saveDraft();
+				return;
+			}
+			if (matchesKey(data, "ctrl+enter") && this.draft.mode === "reply") {
+				void this.sendReply();
 				return;
 			}
 			this.editor.handleInput(data);
@@ -865,12 +979,58 @@ export class AnnotationApp {
 			this.setStatus(this.persistedAnchor ? `Anchor kept at ${shortId(this.persistedAnchor.itemId)}:${this.persistedAnchor.start}.` : "Selection kept.");
 			return;
 		}
-		if (matchesKey(data, "tab")) {
-			this.focus = this.focus === "transcript" ? "notes" : "transcript";
-			this.setStatus(`Focus: ${this.focus}.`);
+		if (data === "S" || matchesKey(data, "shift+s") || matchesKey(data, "ctrl+enter")) {
+			void this.sendPending();
 			return;
 		}
-		if (data === "R") {
+		if (data === "A" || matchesKey(data, "shift+a")) {
+			void this.appendPending();
+			return;
+		}
+		if (data === "a") {
+			this.showAgentNotes = !this.showAgentNotes;
+			this.updateInlineNotes();
+			this.setStatus(this.showAgentNotes ? "Pi notes shown in the transcript." : "Pi notes hidden in the transcript.");
+			return;
+		}
+		if (data === "{" || data === "}") {
+			this.jumpToNote(data === "}" ? 1 : -1);
+			return;
+		}
+		if (matchesKey(data, "tab")) {
+			if (this.focus === "transcript") {
+				const active = this.activeNote();
+				if (active) this.selectNote(this.notes.indexOf(active));
+				this.focus = "notes";
+			} else {
+				this.focus = "transcript";
+				const note = this.selectedNote();
+				if (note) this.focusNoteAnchor(note);
+			}
+			this.setStatus("");
+			return;
+		}
+		const reply = data === "R" || matchesKey(data, "shift+r");
+		const edit = data === "E" || matchesKey(data, "shift+e");
+		const remove = data === "D" || matchesKey(data, "shift+d");
+		if (data === "s" || reply || edit || remove) {
+			const note = this.activeNote();
+			if (data === "s" && note?.status === "pending") {
+				this.openDestination(note);
+				return;
+			}
+			if (reply && this.connected) {
+				this.openReply(note);
+				return;
+			}
+			if (edit || remove) {
+				if (remove) void this.deleteNote(note);
+				else if (note?.status === "pending") this.openDraft(note);
+				else this.setStatus("Select a pending note to edit.", true);
+				return;
+			}
+		}
+		if (matchesKey(data, "ctrl+l") || reply) {
 			if (this.target) this.disconnect("Searching for another Pi.", false);
 			this.startSourceTimer();
 			void this.refreshSources();
@@ -905,20 +1065,12 @@ export class AnnotationApp {
 				void this.deleteNote(note);
 				return;
 			}
-			if (data === "s" && note?.status === "pending") {
-				this.openDestination(note);
-				return;
-			}
 			if (data === "s") {
 				this.setStatus("Select a pending note to send, or a thread to reply.", true);
 				return;
 			}
 			if (data === "r" && note?.status === "thread") {
 				this.openReply(note);
-				return;
-			}
-			if (data === "a") {
-				void this.appendPending();
 				return;
 			}
 			if (data === "c") {
@@ -928,8 +1080,10 @@ export class AnnotationApp {
 		}
 		const halfPageDown = data === "d" || matchesKey(data, "ctrl+d");
 		const halfPageUp = data === "u" || matchesKey(data, "ctrl+u");
-		if (this.focus === "transcript" && (halfPageDown || halfPageUp)) {
-			this.halfPage(halfPageDown ? 1 : -1);
+		const pageDown = matchesKey(data, "pageDown") || matchesKey(data, "space") || data === "f";
+		const pageUp = matchesKey(data, "pageUp") || matchesKey(data, "shift+space") || data === "b";
+		if (this.focus === "transcript" && (halfPageDown || halfPageUp || pageDown || pageUp)) {
+			this.scrollPage(halfPageDown || pageDown ? 1 : -1, halfPageDown || halfPageUp);
 			this.tui.requestRender();
 			return;
 		}
@@ -950,12 +1104,12 @@ export class AnnotationApp {
 			}
 			return;
 		}
-		if (matchesKey(data, ",")) {
+		if (matchesKey(data, ",") || data === "[") {
 			this.moveItem(-1);
 			this.tui.requestRender();
 			return;
 		}
-		if (matchesKey(data, ".")) {
+		if (matchesKey(data, ".") || data === "]") {
 			this.moveItem(1);
 			this.tui.requestRender();
 			return;
@@ -977,14 +1131,14 @@ export class AnnotationApp {
 			this.tui.requestRender();
 			return;
 		}
-		if (data === "g") {
+		if (data === "g" || matchesKey(data, "home")) {
 			this.setScroll(0);
 			this.itemIndex = 0;
 			this.lineIndex = this.items[0] && this.collapsed(this.items[0]) ? -1 : 0;
 			this.tui.requestRender();
 			return;
 		}
-		if (data === "G" || matchesKey(data, "shift+g")) {
+		if (data === "G" || matchesKey(data, "shift+g") || matchesKey(data, "end")) {
 			this.itemIndex = Math.max(0, this.items.length - 1);
 			const item = this.items[this.itemIndex];
 			this.lineIndex = item && this.collapsed(item) ? -1 : Math.max(0, (item?.text.split("\n").length ?? 1) - 1);
@@ -1018,8 +1172,25 @@ export class AnnotationApp {
 	headerLines(width) {
 		const identity = this.target ? sourceName(this.target) : "no live Pi";
 		const first = fit(`${bold("Pi annotate")}  ${accent(identity)}`, width);
-		const second = fit(`${dim(safeText(this.cwd))}  ·  ${this.failed ? errorPaint(this.status) : this.status}`, width);
+		const count = this.items.length;
+		const counts = `${count} message${count === 1 ? "" : "s"} · ${this.pendingNotes().length} pending`;
+		const path = fit(dim(safeText(this.cwd)), Math.max(0, width - visibleWidth(counts) - 5));
+		const second = fit(`${dim(counts)}${path ? `  │  ${path}` : ""}`, width);
 		return [first, second];
+	}
+
+	messageRail(width, height) {
+		const rows = [fit(bold("Messages"), width)];
+		const count = Math.max(0, height - rows.length);
+		const start = Math.max(0, Math.min(this.itemIndex - Math.floor(count / 2), this.items.length - count));
+		for (const [index, item] of this.items.slice(start, start + count).entries()) {
+			const active = start + index === this.itemIndex;
+			const excerpt = item.text.slice(0, width * 2).split("\n", 1)[0];
+			const preview = item.kind === "tool" || !excerpt.trim() ? item.label : `${item.label}: ${compactText(excerpt)}`;
+			const row = fit(`${active ? "▸" : " "} ${preview}`, width);
+			rows.push(active ? selected(row) : dim(row));
+		}
+		return rows;
 	}
 
 	transcriptLines(width, height) {
@@ -1035,6 +1206,7 @@ export class AnnotationApp {
 		this.transcriptViewport = height;
 		const { entries, rows, numberWidth } = layout;
 		const selectedLine = this.selectedGlobalLine();
+		const activeNoteId = this.activeNote()?.id;
 		const visual =
 			this.visualStart && this.visualStart.itemIndex === this.itemIndex
 				? [Math.min(this.visualStart.lineIndex, this.lineIndex), Math.max(this.visualStart.lineIndex, this.lineIndex)]
@@ -1045,6 +1217,13 @@ export class AnnotationApp {
 		for (let index = this.scroll; index < Math.min(rows.length, this.scroll + height); index++) {
 			const row = rows[index];
 			const entry = entries[row.entryIndex];
+			if (row.note) {
+				const { label, preview, answer } = row.note;
+				const marker = activeNoteId === row.note.id ? accent("▌") : dim("│");
+				const [text] = markdownTextLines(row.answer ? answer : preview);
+				lines.push(fit(`${" ".repeat(numberWidth - 2)}${marker} ${bold(row.answer ? "Pi" : label)}  ${text}`, width));
+				continue;
+			}
 			if (entry.type === "head") {
 				const marker = entry.itemIndex === this.itemIndex ? "▸" : " ";
 				const indicator = entry.item.kind === "tool" ? (entry.collapsed ? "▸ " : "▾ ") : "";
@@ -1083,7 +1262,7 @@ export class AnnotationApp {
 		for (const line of wrappedMarkdown(note.text ?? "", inner)) lines.push(fit(`${dim("│")} ${line}`, width));
 		const destination = noteDestination(note);
 		if (destination) lines.push(fit(`${dim("│")} ${dim(`destination: ${destination}`)}`, width));
-		if (note.status === "pending") lines.push(fit(`${dim("│")} ${dim("s send · e edit · d delete · a append")}`, width));
+		if (note.status === "pending") lines.push(fit(`${dim("│")} ${dim("s send · E edit · D delete · A append all")}`, width));
 		if (note.status === "appended") lines.push(fit(`${dim("│")} ${success("delivered to the source editor")}`, width));
 		if (note.status === "thread") {
 			for (const [turnIndex, turn] of (note.turns ?? []).entries()) {
@@ -1104,7 +1283,7 @@ export class AnnotationApp {
 				}
 			}
 		}
-		lines.push(fit(dim("╰"), width));
+		lines.push("");
 		return lines;
 	}
 
@@ -1132,8 +1311,8 @@ export class AnnotationApp {
 		if (!this.draft) return [];
 		const title =
 			this.draft.mode === "reply"
-				? `Reply to ${this.draft.noteId.slice(0, 8)} · Enter sends`
-				: `${this.draft.noteId ? "Edit pending note" : "Your note"} · Enter saves · ctrl+s save then choose destination · Esc closes`;
+				? `Reply to ${this.draft.destination}`
+				: this.draft.noteId ? "Edit pending note" : "Your note";
 		const quote = this.draft.anchor?.quote ? wrapped(quoteLines(this.draft.anchor.quote), Math.max(4, width - 2)).slice(0, 3) : [];
 		const intro = [fit(accent(bold(title)), width), ...quote.map(line => fit(dim(line), width))];
 		const editor = this.editor.render(width);
@@ -1155,19 +1334,18 @@ export class AnnotationApp {
 			"",
 			"j / k, ↓ / ↑      transcript: move by line; notes: scroll by row",
 			"d / u, Ctrl+D/U   transcript: half-page scroll",
-			", / .             transcript: prev/next message (skip collapsed tools); notes: prev/next note",
-			"PgUp / PgDn       notes: scroll by page",
-			"Enter             transcript: expand or collapse the selected tool result",
-			"v                 start visual selection on transcript lines, then c",
-			"c                 draft a note on the selected line",
-			"Enter             save draft (never sends)",
-			"ctrl+s            save and open destination picker",
-			"s                 focus notes or choose where to send the pending note",
-			"r                 notes: reply to selected thread (no picker)",
-			"e / d             notes: edit or delete selected pending note",
-			"a                 notes: append all pending notes to source editor",
-			"Tab               switch transcript / notes focus",
-			"R                 search again for live Pi sessions",
+			", / . or [ / ]    previous / next message",
+			"{ / }             previous / next anchored note",
+			"PgUp / PgDn       scroll by page",
+			"Enter             expand tool output; save a note if editing",
+			"v                 select transcript lines, then press c",
+			"c / Ctrl+S        write / save a note without sending it",
+			"Ctrl+Enter or S   send all pending notes to Original",
+			"s                 choose a destination for one note",
+			"E / R / D         edit, reply to, or delete the active note",
+			"a / A             toggle Pi notes / append pending notes to the Pi editor",
+			"Tab               switch between transcript and note details",
+			"Ctrl+L            find another live Pi session",
 			"Ctrl+R            reconnect to the same Pi; keeps your draft",
 			"q                 quit; Esc closes composer or keeps anchor",
 			"",
@@ -1179,11 +1357,17 @@ export class AnnotationApp {
 	}
 
 	footerLines(width) {
-		const hint = this.focus === "notes"
-			? "Notes: j/k scroll row · ,/. note · PgUp/PgDn page · Tab focus · ? help · c note · s send · r reply · a append · q quit"
-			: "j/k line · d/u page transcript · Enter tool · ,/. message · c note · s send · r reply · Tab focus · a append · ? help · q quit";
+		let hint;
+		if (this.picker) hint = "↑/↓ choose · Enter confirm · Esc cancel";
+		else if (this.draft?.mode === "reply") hint = "Ctrl+Enter send reply · Esc cancel";
+		else if (this.draft) hint = "Ctrl+S save note · Esc cancel";
+		else if (width < 60) hint = this.focus === "notes"
+			? "R reply · Tab transcript · ? help"
+			: "c note · S send all · Tab details · ?";
+		else if (this.focus === "notes") hint = "R reply · S send all · E edit · D delete · Tab transcript · ? help";
+		else hint = "c comment · Ctrl+Enter/S send all · {/} notes · Tab details · ? help";
 		let state = this.status;
-		if (this.busy) state = warning("Working…");
+		if (this.busy) state = warning(this.status);
 		else if (this.failed) state = errorPaint(this.status);
 		return [fit(state, width), fit(dim(hint), width)];
 	}
@@ -1204,24 +1388,17 @@ export class AnnotationApp {
 		if (this.help) {
 			body = this.helpLines(screenWidth, bodyHeight);
 		} else {
-			const wide = screenWidth >= 100;
-			if (wide) {
-				const leftWidth = Math.floor(screenWidth * 0.6);
-				const rightWidth = Math.max(16, screenWidth - leftWidth - 1);
-				const left = this.transcriptLines(leftWidth, bodyHeight);
-				const right = this.notesLines(rightWidth, bodyHeight);
-				this.notesViewport = bodyHeight;
-				body = Array.from({ length: bodyHeight }, (_, index) => `${pad(left[index] ?? "", leftWidth)}${dim("│")}${pad(right[index] ?? "", rightWidth)}`);
-			} else if (bodyHeight < 3) {
-				this.notesViewport = bodyHeight;
-				body = this.focus === "notes" ? this.notesLines(screenWidth, bodyHeight) : this.transcriptLines(screenWidth, bodyHeight);
+			this.notesViewport = bodyHeight;
+			if (this.focus === "notes") {
+				body = this.notesLines(screenWidth, bodyHeight);
+			} else if (screenWidth >= 112) {
+				const railWidth = Math.min(30, Math.floor(screenWidth / 4));
+				const rail = this.messageRail(railWidth, bodyHeight);
+				const transcript = this.transcriptLines(screenWidth - railWidth - 3, bodyHeight);
+				const divider = dim(" │ ");
+				body = transcript.map((line, index) => `${pad(rail[index] ?? "", railWidth)}${divider}${line}`);
 			} else {
-				const transcriptHeight = Math.ceil((bodyHeight - 1) / 2);
-				const notesHeight = bodyHeight - transcriptHeight - 1;
-				this.notesViewport = notesHeight;
-				const transcript = this.transcriptLines(screenWidth, transcriptHeight);
-				const notes = this.notesLines(screenWidth, notesHeight);
-				body = [...transcript, fit(dim("─ notes ─"), screenWidth), ...notes];
+				body = this.transcriptLines(screenWidth, bodyHeight);
 			}
 		}
 		const lines = [...header, ...body.slice(0, bodyHeight), ...composer, ...picker, ...footer];

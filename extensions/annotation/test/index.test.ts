@@ -507,21 +507,23 @@ describe("native review protocol", () => {
 		const anchor = { itemId: "u1", start: 0, end: 18, quote: "Please explain", sourceText: "Please **explain**" };
 		const saved = await request({ action: "save", anchor, text: "why?" });
 		assert.equal(saved.status, 200);
-		const { noteId: id, notes } = JSON.parse(saved.body);
-		assert.deepEqual(notes[0].anchor, anchor);
-		const payload = { action: "send", requestId: randomUUID(), noteIds: [id], noteVersions: [notes[0].version], text: "also this" };
+		const second = await request({ action: "save", anchor, text: "what invalidates it?" });
+		assert.equal(second.status, 200);
+		const { notes } = JSON.parse(second.body) as { notes: { id: string; anchor: typeof anchor; version: string }[] };
+		assert.deepEqual(notes.map(note => note.anchor), [anchor, anchor]);
+		const payload = { action: "send", requestId: randomUUID(), noteIds: notes.map(note => note.id), noteVersions: notes.map(note => note.version), text: "also this" };
 		t.ctx.isIdle = () => false;
 		assert.match((await request(payload)).body, /busy/i);
 		assert.deepEqual(t.userMessages, []);
 		t.ctx.isIdle = () => true;
 		const sent = request(payload);
 		for (let i = 0; i < 100 && !t.userMessages.length; i++) await delay(5);
-		const message = "> Please explain\n\nwhy?\n\nalso this";
+		const message = "> Please explain\n\nwhy?\n\n> Please explain\n\nwhat invalidates it?\n\nalso this";
 		assert.deepEqual(t.userMessages, [{ message, delivery: { expandPromptTemplates: false } }]);
 		const listener = t.listeners.get("message_end")![0]!;
 		await listener({ message: { role: "user", content: message } }, { sessionManager: { getSessionId: () => "other" } });
 		await listener({ message: { role: "user", content: "different" } }, t.ctx);
-		assert.equal(JSON.parse((await request()).body).notes[0].status, "pending");
+		assert.deepEqual(JSON.parse((await request()).body).notes.map((note: { status: string }) => note.status), ["pending", "pending"]);
 		assert.match((await request({ action: "check-send", requestId: payload.requestId })).body, /still in progress/i);
 		assert.match((await request(payload)).body, /still in progress/i);
 		for (const outcome of ["sent", "not-sent"]) {
@@ -532,13 +534,13 @@ describe("native review protocol", () => {
 		await t.emitDispatched({ message: { role: "user", content: [{ type: "text", text: message }] } });
 		const ack = JSON.parse((await sent).body);
 		assert.equal(ack.sentRequestId, payload.requestId);
-		assert.equal(ack.notes[0].status, "sent");
+		assert.deepEqual(ack.notes.map((note: { status: string }) => note.status), ["sent", "sent"]);
 		assert.equal(t.editor(), "unfinished editor draft");
 		await t.shutdown();
 		const reopened = await reviewSession(root, { branch });
 		assert.deepEqual(JSON.parse((await reopened.request(payload)).body), ack);
 		assert.equal((await reopened.request({ ...payload, text: "different" })).status, 409);
-		assert.match((await reopened.request({ ...payload, noteVersions: ["another version"] })).body, /already used/i);
+		assert.match((await reopened.request({ ...payload, noteVersions: ["another version", payload.noteVersions[1]] })).body, /already used/i);
 		assert.deepEqual(reopened.t.userMessages, []);
 	});
 
