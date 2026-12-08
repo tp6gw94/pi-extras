@@ -39,15 +39,18 @@ herdr-app do tab.new --name "Pi Annotation" --folder "$PWD" --argv '["/absolute/
 
 ## Annotate the conversation
 
-In the transcript pane, use `,` and `.` to jump to the previous and next message. Press `c` to write a note on the selected line, `Enter` to save the draft, and `s` to choose where to send it. Select an existing thread and press `r` to reply. Press `?` for other keys.
+The message list is on the left in a wide terminal. On a narrow terminal, the transcript takes the full width. Notes and short Pi replies appear under the lines they refer to. Press `Tab` to read the full note and its replies.
 
-The transcript starts with the current conversation. Long lines wrap at the pane width; `d` and `u` scroll half a page.
-
-Press `Tab` to focus the notes pane. Use `j` or Down and `k` or Up to scroll one rendered row at a time within the selected note. Use `PgUp` and `PgDn` to scroll by page. Use `,` and `.` to jump to the start of the previous and next note.
+- `j` and `k` move by line. `,` and `.` jump between messages. `{` and `}` jump between notes.
+- `c` comments on the current line. To select multiple lines, press `v` first. `Ctrl+S` saves without sending.
+- `E` edits a pending note, `D` deletes it, and `R` replies to an existing thread. Press `Ctrl+Enter` in the reply editor to send it to the same session.
+- `a` shows or hides Pi-authored notes in the transcript. Press `?` for the rest of the shortcuts.
 
 ## Send notes to Pi
 
-The first send in each annotation thread asks where the note goes.
+Press `S` or `Ctrl+Enter` in the review to send all pending notes as one message to the original Pi session. Notes already sent, assigned to a thread, or appended to the Pi editor are not sent again. If the quoted source text changed, the note stays pending. Press `A` to append pending notes to the Pi editor without sending.
+
+To send one note, press `s` and choose a destination:
 
 - **Original** sends the note to the Pi session you are reading.
 - **New session** starts a clean Pi session with the note and any quoted text. It does not copy the source conversation.

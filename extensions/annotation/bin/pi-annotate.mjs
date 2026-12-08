@@ -14,13 +14,12 @@ Options:
   -h, --help              Show this help
 
 Keys:
-  Transcript: j/k or ↑/↓ move; d/u or Ctrl+D/U scroll half-page; Enter toggles tool output
-              ,/. previous/next message; v visual selection; c draft note
-  Notes: j/k or ↓/↑ scroll one row; PgUp/PgDn scroll one page; ,/. previous/next note
-         s send with destination; r reply; a append pending notes to the source editor
-         e edit or d delete the selected pending note
-  Composer: Enter saves a note or sends a reply
-  Tab switch panes; R search again; q quit; Esc closes the composer or keeps the anchor
+  Review: j/k move; d/u scroll half a page; PgUp/PgDn scroll a page; Enter toggles tool output
+          ,/. or [/] jump to messages; {/} jump to notes; Tab switches to note details
+  Notes: c comment; Ctrl+S save a comment; E edit; R reply; D delete; a toggle Pi notes
+         S or Ctrl+Enter send all pending notes to Original; s choose where to send one note
+         A append pending notes to the source editor
+  Ctrl+L find another Pi; Ctrl+R reconnect; ? help; q quit; Esc cancel
 `;
 
 function fail(message) {

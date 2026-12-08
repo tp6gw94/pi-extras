@@ -7,6 +7,7 @@ export const TOKEN_HEADER = "x-annotate-token";
 export const SOURCE_POLL_MS = 1500;
 export const REVIEW_POLL_MS = 1200;
 export const REQUEST_TIMEOUT_MS = 5000;
+const SEND_TIMEOUT_MS = 10000;
 
 const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
 
@@ -95,13 +96,14 @@ export function fixedUrl(source, endpoint) {
 	return `http://127.0.0.1:${source.port}/${encodeURIComponent(source.sessionId)}/api/${endpoint}`;
 }
 
-async function request(source, endpoint, init, fetchImpl) {
+async function request(source, endpoint, init, fetchImpl, timeoutMs = REQUEST_TIMEOUT_MS) {
+	const timeout = AbortSignal.timeout(timeoutMs);
 	let response;
 	try {
 		response = await fetchImpl(fixedUrl(source, endpoint), {
 			...init,
 			redirect: "error",
-			signal: init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]) : AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+			signal: init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout,
 			headers: { [TOKEN_HEADER]: source.token, ...(init?.headers ?? {}) },
 		});
 	} catch (error) {
@@ -157,6 +159,7 @@ export function createReviewClient(source, fetchImpl = fetch, signal) {
 				"review",
 				{ method: "POST", signal, headers: { "content-type": "application/json" }, body: JSON.stringify(action) },
 				fetchImpl,
+				action.action === "send" ? SEND_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
 			);
 			if (!Array.isArray(body?.notes)) throw new Error("Live Pi returned an unexpected review.");
 			return body;

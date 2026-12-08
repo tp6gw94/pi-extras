@@ -47,6 +47,10 @@ function makeFixture({ items, notes = [] }) {
 			);
 		}
 		if (action.action === "delete") state.notes = state.notes.filter((note) => note.id !== action.noteId);
+		if (action.action === "send") {
+			state.notes = state.notes.map((note) => action.noteIds.includes(note.id) ? { ...note, status: "sent" } : note);
+			return { ok: true, status: 200, json: async () => ({ notes: state.notes, sentRequestId: action.requestId }) };
+		}
 		return { ok: true, status: 200, json: async () => ({ notes: state.notes }) };
 	};
 	const tui = {
@@ -90,7 +94,7 @@ test("selects the one live source and saving a note never sends it", async () =>
 		["save"],
 	);
 	assert.match(app.render(100).join("\n"), /Note saved\. Nothing was sent/);
-	assert.match(app.render(100).join("\n"), /Your note · pending/);
+	assert.match(stripVTControlCharacters(app.render(100).join("\n")), /Pending  note text/);
 
 	app.handleInput("s");
 	const picker = app.render(100).join("\n");
@@ -104,6 +108,82 @@ test("selects the one live source and saving a note never sends it", async () =>
 	assert.deepEqual(fixture.posts.at(-1), { action: "start", noteId: "note-1", destination: "original", expectedVersion: "v1" });
 	assert.match(app.render(100).join("\n"), /Pi/);
 	app.dispose();
+});
+
+test("S sends current, unassigned notes in one message and never resends them", async (t) => {
+	const anchor = { itemId: "i1", start: 0, end: 5, quote: "hello", sourceText: "hello" };
+	const fixture = makeFixture({
+		items: [{ id: "i1", kind: "user", label: "You", text: "hello" }],
+		notes: [
+			{ id: "first", status: "pending", anchor, text: "first note", version: "v1" },
+			{ id: "second", status: "pending", anchor: null, text: "second note", version: "v2" },
+			{ id: "stale", status: "pending", anchor: { ...anchor, sourceText: "other" }, text: "stale note", version: "v3" },
+			{ id: "thread", status: "thread", anchor, text: "already routed", destination: "fork", turns: [] },
+			{ id: "sent", status: "sent", anchor, text: "already sent" },
+			{ id: "appended", status: "appended", anchor, text: "already in the editor" },
+		],
+	});
+	const app = appFor(fixture);
+	t.after(() => app.dispose());
+	await app.mount();
+
+	app.handleInput("S");
+	await new Promise(setImmediate);
+	assert.equal(fixture.posts.length, 1);
+	const { requestId, ...batch } = fixture.posts[0];
+	assert.match(requestId, /^[0-9a-f-]{36}$/i);
+	assert.deepEqual(batch, { action: "send", noteIds: ["first", "second"], noteVersions: ["v1", "v2"], text: "" });
+	assert.match(app.render(100).join("\n"), /Sent 2 notes to Original\. 1 stale note left pending\./);
+
+	app.handleInput("\t");
+	app.handleInput("\u001b[13;5u");
+	assert.match(app.render(100).join("\n"), /No pending notes match the current transcript/);
+	assert.equal(fixture.posts.length, 1);
+});
+
+test("the transcript places notes under their source lines and braces jump between them", async (t) => {
+	const anchor = (itemId, quote, start = 0) => ({ itemId, start, end: start + quote.length, quote });
+	const fixture = makeFixture({
+		items: [
+			{ id: "one", kind: "user", label: "You", text: "first line\nsecond line" },
+			{ id: "two", kind: "assistant", label: "Assistant", text: "third line" },
+		],
+		notes: [
+			{ id: "n1", status: "pending", anchor: anchor("one", "second line", 11), text: "first annotation", version: "v1" },
+			{ id: "agent", status: "agent", anchor: anchor("two", "third line"), text: "Pi annotation" },
+		],
+	});
+	const app = appFor(fixture);
+	t.after(() => app.dispose());
+	await app.mount();
+	const screen = (width = 120) => app.render(width).map(stripVTControlCharacters).join("\n");
+	assert.match(screen(), /^Messages\s+│/m);
+	assert.doesNotMatch(screen(60), /^Messages\s+│/m);
+	assert.match(screen(), /2 second line[^\n]*\n[^\n]*│ +[│▌] Pending  first annotation/);
+	app.handleInput("}");
+	assert.match(screen(), /›\s*2 second line[^\n]*\n[^\n]*▌[^\n]*first annotation/);
+	app.handleInput("}");
+	assert.match(screen(), /›\s*1 third line[^\n]*\n[^\n]*▌[^\n]*Pi annotation/);
+	app.handleInput("{");
+	app.handleInput("a");
+	assert.doesNotMatch(screen(), /Pi annotation/);
+	assert.match(screen(), /first annotation/);
+	app.handleInput("E");
+	assert.match(screen(), /Edit pending note/);
+	app.handleInput("\x13");
+	await new Promise(setImmediate);
+	assert.equal(fixture.posts[0].noteId, "n1");
+	assert.doesNotMatch(screen(), /Send this note to/);
+});
+
+test("Ctrl+Enter sends the same batch as S", async (t) => {
+	const fixture = makeFixture({ items: [], notes: [{ id: "pending", status: "pending", anchor: null, text: "question", version: "v1" }] });
+	const app = appFor(fixture);
+	t.after(() => app.dispose());
+	await app.mount();
+	app.handleInput("\u001b[13;5u");
+	await new Promise(setImmediate);
+	assert.deepEqual(fixture.posts.map(({ action, noteIds }) => ({ action, noteIds })), [{ action: "send", noteIds: ["pending"] }]);
 });
 
 test("a compact terminal keeps the draft editor visible", async () => {
@@ -143,18 +223,22 @@ test("reply has no destination picker and shows Pi activity", async () => {
 	});
 	const app = appFor(fixture);
 	await app.mount();
-	app.handleInput("\t");
-	app.handleInput("r");
+	app.handleInput("R");
 	assert.doesNotMatch(app.render(100).join("\n"), /Send this note to/);
-	for (const character of "follow up") app.handleInput(character);
-	app.handleInput("\r");
+	for (const character of "Still wondering") app.handleInput(character);
+	app.handleInput("\x13");
+	assert.equal(fixture.posts.length, 0);
+	app.handleInput("\u001b[13;5u");
 	await settle();
 
 	assert.equal(fixture.posts.length, 1);
 	assert.equal(fixture.posts[0].action, "reply");
+	assert.equal(fixture.posts[0].noteId, "thread-1");
+	assert.equal(fixture.posts[0].text, "Still wondering");
 	assert.match(fixture.posts[0].requestId, /^[0-9a-f-]{36}$/);
+	assert.match(stripVTControlCharacters(app.render(100).join("\n")), /▌ Pi  thinking/);
+	app.handleInput("\t");
 	const rendered = app.render(100).join("\n");
-	assert.match(rendered, /Pi · thinking/);
 	assert.match(rendered, /destination: original/);
 	assert.doesNotMatch(rendered, /Select the live Pi/);
 	app.dispose();
@@ -179,12 +263,10 @@ test("notes navigation scrolls one rendered row or selects another thread at its
 	t.after(() => app.dispose());
 	await app.mount();
 	const body = () => app.render(100).slice(2, -2).map(stripVTControlCharacters);
-	const transcript = body().map((line) => line.slice(0, 60));
+	const transcript = body();
 	const notes = (...keys) => {
 		for (const key of keys) app.handleInput(key);
-		const rows = body();
-		assert.deepEqual(rows.map((line) => line.slice(0, 60)), transcript);
-		return rows.map((line) => line.slice(61).trimEnd());
+		return body();
 	};
 	const first = notes("\t");
 	assert.match(first[0], /▌ Your note .* one$/);
@@ -221,6 +303,8 @@ test("notes navigation scrolls one rendered row or selects another thread at its
 	assert.deepEqual({ top: topReversal, bottom: bottomReversal }, { top: down, bottom: beforeEnd });
 	assert.deepEqual(notes("j", ","), first);
 	assert.deepEqual(notes("."), second);
+	app.handleInput("\t");
+	assert.deepEqual(body(), transcript);
 });
 
 test("narrow and wide renders fit, keep Chinese text, and strip terminal controls", async () => {
@@ -233,7 +317,7 @@ test("narrow and wide renders fit, keep Chinese text, and strip terminal control
 			{
 				id: "n1",
 				status: "thread",
-				anchor: { itemId: "i1", start: 0, end: 5, quote: "第一行", sourceText: "第一行" },
+				anchor: { itemId: "i1", start: 0, end: 3, quote: "第一行", sourceText: "第一行" },
 				text: "備註",
 				destination: "fork",
 				turns: [
@@ -256,7 +340,7 @@ test("narrow and wide renders fit, keep Chinese text, and strip terminal control
 	}
 	const narrow = app.render(40).join("\n");
 	assert.match(narrow, /第一行/);
-	assert.match(narrow, /Your note/);
+	assert.match(narrow, /備註/);
 	assert.doesNotMatch(narrow, /\u0007|\u001b\]0;owned/);
 	app.dispose();
 });
@@ -302,7 +386,7 @@ test("a stale poll cannot backdate the saved note list", async () => {
 	await settle();
 
 	const rendered = app.render(100).join("\n");
-	assert.match(rendered, /Your note · pending/);
+	assert.match(stripVTControlCharacters(rendered), /Pending  /);
 	assert.match(rendered, /Note saved\. Nothing was sent/);
 	assert.doesNotMatch(rendered, /No notes yet/);
 	app.dispose();
@@ -343,7 +427,7 @@ test("keys during a pending mutation cannot reroute or cancel it", async () => {
 	app.handleInput("\x1b");
 	const ignored = app.render(100).join("\n");
 	assert.match(ignored, /Sending save/);
-	assert.match(ignored, /Your note · Enter saves/);
+	assert.match(ignored, /Ctrl\+S save note · Esc cancel/);
 	assert.doesNotMatch(ignored, /Searching for another Pi/);
 	assert.match(ignored, /main · session/);
 
@@ -384,10 +468,10 @@ test("d and u half-page the transcript viewport without moving the selected raw 
 	app.handleInput("\x04");
 	assert.match(topLine(), /^ 12 line 11\b/);
 	const paged = app.render(100).join("\n");
-	for (const key of ["\x1b[5~", "\x1b[6~"]) {
-		app.handleInput(key);
-		assert.equal(app.render(100).join("\n"), paged);
-	}
+	app.handleInput("\x1b[5~");
+	assert.match(topLine(), /^› 1 line 0\b/);
+	app.handleInput("\x1b[6~");
+	assert.equal(app.render(100).join("\n"), paged);
 	app.handleInput("\x15");
 	assert.match(topLine(), /^  6 line 5\b/);
 	app.handleInput("d");
@@ -402,7 +486,7 @@ test("d and u half-page the transcript viewport without moving the selected raw 
 	app.render(50);
 	app.handleInput("d");
 	const tiny = app.render(50).map(stripVTControlCharacters).join("\n");
-	assert.match(tiny, /^› 1 line 0$/m);
+	assert.match(tiny, /^  2 line 1$/m);
 	assert.doesNotMatch(tiny, /▸ You/);
 
 	fixture.tui.terminal.rows = 16;
@@ -508,7 +592,7 @@ test("half-page scrolling reaches the tail of one wrapped line and keeps its UTF
 test("width changes keep the reading position in the top wrapped line", async (t) => {
 	const text = Array.from({ length: 300 }, (_, index) => `mark${String(index).padStart(3, "0")} 中文\t👩🏽‍💻 **樣式**`).join(" ");
 	const fixture = makeFixture({ items: [{ id: "i1", kind: "user", label: "You", text: `selected above\n${text}` }] });
-	fixture.tui.terminal.rows = 20;
+	fixture.tui.terminal.rows = 12;
 	const app = appFor(fixture);
 	t.after(() => app.dispose());
 	await app.mount();
@@ -734,7 +818,7 @@ test("tool results start collapsed, Enter toggles the summary, and collapsed con
 });
 
 test("a tool-only transcript keeps its collapsed selection and line count visible", async (t) => {
-	const label = `Tool read ${"漢".repeat(30)} raw-file.txt · 1 line`;
+	const label = `Tool read ${"漢".repeat(50)} raw-file.txt · 1 line`;
 	const fixture = makeFixture({ items: [{ id: "i1", kind: "tool", label, text: "tool output" }] });
 	const app = appFor(fixture);
 	t.after(() => app.dispose());
@@ -919,7 +1003,7 @@ test("a changed snapshot refreshes styled rows and their raw anchors", async (t)
 
 test("polling and resizing keep a manually scrolled viewport and the collapsed tool selection", async (t) => {
 	const items = [
-		{ id: "i1", kind: "user", label: "You", text: "x".repeat(90) },
+		{ id: "i1", kind: "user", label: "You", text: "x".repeat(120) },
 		{ id: "i2", kind: "tool", label: "Tool bash · 1 line", text: "tool raw" },
 		{ id: "i3", kind: "assistant", label: "Assistant", text: ["after", ...Array.from({ length: 30 }, (_, index) => `more ${index}`)].join("\n") },
 	];
@@ -946,8 +1030,9 @@ test("polling and resizing keep a manually scrolled viewport and the collapsed t
 	app.render(100);
 	app.handleInput("j");
 	app.handleInput("d");
-	const scrolled = app.render(100).join("\n");
-	assert.match(stripVTControlCharacters(scrolled.split("\n")[2]), /^  Assistant\b/);
+	const body = () => app.render(100).slice(2, -2).join("\n");
+	const scrolled = body();
+	assert.match(stripVTControlCharacters(scrolled), /^  Assistant\b/);
 	assert.doesNotMatch(stripVTControlCharacters(scrolled), /^▸ ▸ Tool bash/m);
 	selected = true;
 	const renderedPoll = Promise.withResolvers();
@@ -957,15 +1042,15 @@ test("polling and resizing keep a manually scrolled viewport and the collapsed t
 		if (snapshotRead) renderedPoll.resolve();
 	};
 	await renderedPoll.promise;
-	assert.equal(app.render(100).join("\n"), scrolled);
+	assert.equal(body(), scrolled);
 	items.push({ id: "i4", kind: "user", label: "You", text: "new prompt" });
 	app.handleInput("\x12");
 	await settle();
-	assert.equal(app.render(100).join("\n"), scrolled);
-	items[0] = { ...items[0], text: "x".repeat(150) };
+	assert.equal(body(), scrolled);
+	items[0] = { ...items[0], text: "x".repeat(230) };
 	app.handleInput("\x12");
 	await settle();
-	assert.equal(app.render(100).join("\n"), scrolled);
+	assert.equal(body(), scrolled);
 	const assertTop = () => {
 		const screen = app.render(40).map(stripVTControlCharacters);
 		assert.doesNotMatch(screen.join("\n"), /^▸ ▸ Tool bash/m);
@@ -976,7 +1061,7 @@ test("polling and resizing keep a manually scrolled viewport and the collapsed t
 	fixture.tui.terminal.rows = 14;
 	assertTop();
 	fixture.tui.terminal.rows = 12;
-	assert.equal(app.render(100).join("\n"), scrolled);
+	assert.equal(body(), scrolled);
 	app.handleInput("u");
 	assert.match(app.render(100).map(stripVTControlCharacters).join("\n"), /^▸ ▸ Tool bash · 1 line/m);
 	app.handleInput("j");
