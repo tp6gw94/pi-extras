@@ -29,7 +29,9 @@ If no session appears, the app says so. Start Pi in that directory, or run `/rel
 
 ### Open the app in Herdr
 
-Run `/annotate-herdr` in a local Pi session in Herdr Desktop. The command opens a Herdr terminal tab that runs the app with the source session's working directory. Run the command again to return to the existing terminal tab. The Pi you select in the app stays selected when you move focus to another pane.
+Run `/annotate-herdr` in a local Pi session in Herdr Desktop. The command opens a Herdr terminal tab that runs the app with the source session's working directory. Run the command again to return to the running app. The Pi you select in the app stays selected when you move focus to another pane.
+
+If you opened the app with `/annotate-herdr`, press `q` to quit and close its review pane. Herdr closes the tab only if that was its last pane.
 
 To open the tab yourself, use the Herdr CLI. The binary path must be absolute:
 
