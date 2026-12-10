@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import { connect } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +19,7 @@ function fakeHerdr(spaces: unknown[]) {
 }
 
 const piArgv = ["/opt/pi install/node", "/opt/pi install/cli.js"] as const;
+const herdr = "/opt/Herdr CLI/herdr-app";
 
 const spaces = [
 	{ id: "space-focused", tabs: [{ id: "t1", terminals: [{ terminal: "term-other" }] }] },
@@ -28,6 +30,7 @@ test("opens the working diff as a tab in the source terminal's space", async () 
 	const { calls, run } = fakeHerdr(spaces);
 	const tab = await openHunkTab({
 		run,
+		herdr,
 		terminal: "term-source",
 		cwd: "/work/tree",
 		hunk: "/opt/homebrew/bin/hunk",
@@ -41,7 +44,10 @@ test("opens the working diff as a tab in the source terminal's space", async () 
 	assert.equal(opened.space, "space-source");
 	assert.equal(opened.folder, "/work/tree");
 	assert.equal(opened.focus, true);
-	assert.deepEqual(opened.argv, [
+	assert.equal(opened.argv[0], process.execPath);
+	assert.match(opened.argv[1], /\/lib\/herdr-review\.mjs$/);
+	assert.equal(opened.argv[2], herdr);
+	assert.deepEqual(opened.argv.slice(3), [
 		"/usr/bin/env",
 		"HUNK_PI_ENDPOINT=/tmp/pi-hunk-x/pi.sock",
 		"HUNK_PI_SESSION=session-a",
@@ -54,7 +60,6 @@ test("opens the working diff as a tab in the source terminal's space", async () 
 		"--disable-extension",
 		"send-to-pi",
 	]);
-	assert.ok(!opened.argv.includes("--no-extensions"));
 });
 
 test("finds the source space after malformed tabs and terminal entries", async () => {
@@ -62,7 +67,7 @@ test("finds the source space after malformed tabs and terminal entries", async (
 		{ id: "space-malformed", tabs: [null, { terminals: {} }, { terminals: [null] }] },
 		...spaces,
 	]);
-	const tab = await openHunkTab({ run, terminal: "term-source", cwd: "/work/tree", hunk: "/hunk", endpoint: "/tmp/x/pi.sock", sessionId: "s", extension: "/e.mjs", piArgv });
+	const tab = await openHunkTab({ run, herdr, terminal: "term-source", cwd: "/work/tree", hunk: "/hunk", endpoint: "/tmp/x/pi.sock", sessionId: "s", extension: "/e.mjs", piArgv });
 	assert.equal(tab, "tab-9");
 	assert.equal(JSON.parse(calls[1][2]).space, "space-source");
 });
@@ -70,7 +75,7 @@ test("finds the source space after malformed tabs and terminal entries", async (
 test("fails instead of guessing a space when the source terminal is absent", async () => {
 	const { calls, run } = fakeHerdr(spaces);
 	await assert.rejects(
-		openHunkTab({ run, terminal: "term-missing", cwd: "/work/tree", hunk: "/hunk", endpoint: "/tmp/x/pi.sock", sessionId: "s", extension: "/e.mjs", piArgv }),
+		openHunkTab({ run, herdr, terminal: "term-missing", cwd: "/work/tree", hunk: "/hunk", endpoint: "/tmp/x/pi.sock", sessionId: "s", extension: "/e.mjs", piArgv }),
 		/Herdr cannot locate the source terminal/,
 	);
 	assert.equal(calls.length, 1);
@@ -79,7 +84,7 @@ test("fails instead of guessing a space when the source terminal is absent", asy
 test("fails instead of guessing a space without a Herdr terminal id", async () => {
 	const { run } = fakeHerdr(spaces);
 	await assert.rejects(
-		openHunkTab({ run, terminal: "", cwd: "/work/tree", hunk: "/hunk", endpoint: "/tmp/x/pi.sock", sessionId: "s", extension: "/e.mjs", piArgv }),
+		openHunkTab({ run, herdr, terminal: "", cwd: "/work/tree", hunk: "/hunk", endpoint: "/tmp/x/pi.sock", sessionId: "s", extension: "/e.mjs", piArgv }),
 		/Herdr cannot locate the source terminal/,
 	);
 });
@@ -98,7 +103,7 @@ test("reports a missing Hunk installation instead of guessing", async () => {
 	await assert.rejects(resolveHunk(async () => ({ code: 1, stdout: "" })), /Hunk is not on Pi's PATH/);
 });
 
-function piCommand(t: TestContext, exec: ExtensionAPI["exec"], sendUserMessage: ExtensionAPI["sendUserMessage"] = () => {}) {
+function piCommand(t: TestContext, exec: ExtensionAPI["exec"], sendUserMessage: ExtensionAPI["sendUserMessage"] = () => {}, main?: { cwd: string; registry: string }) {
 	const terminal = process.env.HC_TERMINAL_ID;
 	process.env.HC_TERMINAL_ID = "term-source";
 	t.after(() => {
@@ -117,9 +122,10 @@ function piCommand(t: TestContext, exec: ExtensionAPI["exec"], sendUserMessage: 
 			if (event === "session_shutdown") shutdown = listener as typeof shutdown;
 			if (event === "message_end") messageEnd = listener as typeof messageEnd;
 		},
-	} as ExtensionAPI);
+	} as ExtensionAPI, main?.registry);
 	const ctx = {
-		cwd: "/work/tree",
+		cwd: main?.cwd ?? "/work/tree",
+		mode: main && "tui",
 		sessionManager: { getSessionId: () => "session-a" },
 		ui: { notify: (message: string) => notifications.push(message) },
 	} as unknown as ExtensionCommandContext;
@@ -135,22 +141,24 @@ function piCommand(t: TestContext, exec: ExtensionAPI["exec"], sendUserMessage: 
 const result = (stdout: string, code = 0) => ({ stdout, code, stderr: "", killed: false });
 const installedHerdr = join(homedir(), ".local", "bin", "herdr-app");
 
-async function openMain(t: TestContext, submit: ExtensionAPI["sendUserMessage"]) {
+async function openMain(t: TestContext, submit: ExtensionAPI["sendUserMessage"], main?: { cwd: string; registry: string }) {
 	let endpoint = "";
+	let sessionId = "";
 	const pi = piCommand(t, async (command, args) => {
 		if (command === "/usr/bin/which") return result(`/pi/bin/${args[0]}\n`);
 		if (args[0] === "ls") return result(JSON.stringify({ spaces }));
 		const prefix = "HUNK_PI_ENDPOINT=";
 		const { argv }: { argv: string[] } = JSON.parse(args[2]);
 		endpoint = argv.find((arg) => arg.startsWith(prefix))!.slice(prefix.length);
+		sessionId = argv.find((arg) => arg.startsWith("HUNK_PI_SESSION="))!.slice("HUNK_PI_SESSION=".length);
 		return result('{"tab":"tab-1"}');
-	}, submit);
+	}, submit, main);
 	await pi.run();
 	assert.ok(endpoint);
 	return {
 		...pi,
 		send: (prompt: string) => new Promise<string | undefined>((resolve, reject) => {
-			const socket = connect(endpoint, () => socket.write(`${JSON.stringify({ type: "send", sessionId: "session-a", prompt })}\n`));
+			const socket = connect(endpoint, () => socket.write(`${JSON.stringify({ type: "send", sessionId, prompt })}\n`));
 			socket.setEncoding("utf8");
 			let input = "";
 			socket.on("data", (text) => { input += text; });
@@ -187,6 +195,23 @@ test("Main acknowledges the exact Hunk user message and does not replace a pendi
 	assert.deepEqual(deliveries, [["review notes", { deliverAs: "followUp" }]]);
 });
 
+test("the original launch endpoint refuses notes after the checkout is recreated", { timeout: 3000 }, async (t) => {
+	const root = await mkdtemp("/tmp/hunk-launch-");
+	t.after(() => rm(root, { recursive: true, force: true }));
+	const cwd = join(root, "checkout");
+	await mkdir(cwd);
+	const deliveries: string[] = [];
+	const pi = await openMain(t, (prompt) => {
+		deliveries.push(prompt as string);
+		void pi.endUserMessage(prompt as string);
+	}, { cwd, registry: join(root, "registry") });
+	assert.equal(await pi.send("notes while the checkout is live"), "accepted");
+	await rename(cwd, `${cwd}.old`);
+	await mkdir(cwd);
+	assert.equal(await pi.send("notes for the old checkout"), "mismatch");
+	assert.deepEqual(deliveries, ["notes while the checkout is live"]);
+});
+
 test("shutdown closes a pending Main request without acknowledging it", { timeout: 3000 }, async (t) => {
 	let submit!: () => void;
 	const submitted = new Promise<void>((resolve) => { submit = resolve; });
@@ -210,6 +235,7 @@ test("opens through the installed Herdr app when lookup fails without stderr", a
 	await pi.run();
 	assert.equal(opened.length, 1);
 	const [{ argv }] = opened;
+	assert.equal(argv[2], installedHerdr);
 	assert.ok(argv.includes(`HUNK_PI_ARGV=${JSON.stringify([process.execPath, process.argv[1]])}`));
 	assert.match(pi.notifications[0], /opened in Herdr tab tab-installed/);
 });

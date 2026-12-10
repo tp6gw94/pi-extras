@@ -1,3 +1,5 @@
+import { reviewArgv } from "../../lib/herdr-review.mjs";
+
 export type CommandResult = { code: number; stdout: string };
 export type Run = (args: string[]) => Promise<CommandResult>;
 type Exec = (command: string, args: string[]) => Promise<CommandResult>;
@@ -40,6 +42,7 @@ export function hunkArgv(hunk: string, endpoint: string, sessionId: string, exte
 
 export async function openHunkTab(options: {
 	run: Run;
+	herdr: string;
 	terminal: string;
 	cwd: string;
 	hunk: string;
@@ -49,8 +52,8 @@ export async function openHunkTab(options: {
 	piArgv: PiArgv;
 	name?: string;
 }): Promise<string> {
-	const { run, terminal, cwd, hunk, endpoint, sessionId, extension, piArgv, name = "Hunk" } = options;
-	return openHerdrTab({ run, terminal, cwd, name, argv: hunkArgv(hunk, endpoint, sessionId, extension, piArgv) });
+	const { run, herdr, terminal, cwd, hunk, endpoint, sessionId, extension, piArgv, name = "Hunk" } = options;
+	return openHerdrTab({ run, terminal, cwd, name, argv: reviewArgv(herdr, hunkArgv(hunk, endpoint, sessionId, extension, piArgv)) });
 }
 
 export async function openHerdrTab({ run, terminal, cwd, argv, name, reuseTab }: {

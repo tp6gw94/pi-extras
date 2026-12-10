@@ -1,16 +1,25 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { after, test } from "node:test";
+import { startHunkBridge } from "../bridge.ts";
 import extension from "../hunk-extension.mjs";
 
 const MAIN = "Main (this Pi)";
 const BACKGROUND = "New Pi (background thread)";
+const originalTmpdir = process.env.TMPDIR;
+const temp = await mkdtemp("/tmp/hunk-test-");
+process.env.TMPDIR = temp;
+after(async () => {
+	if (originalTmpdir === undefined) delete process.env.TMPDIR;
+	else process.env.TMPDIR = originalTmpdir;
+	await rm(temp, { recursive: true, force: true });
+});
 const originalPiArgv = process.env.HUNK_PI_ARGV;
 process.env.HUNK_PI_ARGV = JSON.stringify([process.execPath, "/launch/bin/pi"]);
 after(() => {
@@ -49,9 +58,9 @@ function replyServer(handler: (request: unknown) => string | undefined) {
 	return { server, requests };
 }
 
-async function listening(handler: (request: unknown) => string | undefined) {
+async function listening(handler: (request: unknown) => string | undefined, parent = tmpdir()) {
 	const { server, requests } = replyServer(handler);
-	const directory = await mkdtemp(join(tmpdir(), "hunk-test-"));
+	const directory = await mkdtemp(join(parent, "pi-hunk-"));
 	const endpoint = join(directory, "pi.sock");
 	await new Promise<void>((resolve) => server.listen(endpoint, resolve));
 	return { endpoint, requests, server, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
@@ -99,7 +108,9 @@ function fakeChild(events: PiEvents, code: number, stdinError: boolean): Child {
 
 type Call = { command: string; args: string[]; cwd?: string; child: Child };
 
-function harness(choices: string[], scripts: { piEvents?: PiEvents; piCode?: number; hunkCode?: number; piStdinError?: boolean; hunkStdinError?: boolean; realHunk?: boolean; realPiRoot?: string } = {}) {
+type Choice = string | ((options: string[]) => string | undefined | Promise<string>);
+
+function harness(choices: Choice[], scripts: { piEvents?: PiEvents; piCode?: number; hunkCode?: number; piStdinError?: boolean; hunkStdinError?: boolean; realHunk?: boolean; realPiRoot?: string } = {}) {
 	const calls: Call[] = [];
 	const hunkExecutable = process.env.HUNK_PI_HUNK ?? "hunk";
 	const spawnProcess = ((command: string, args: string[], options: { cwd?: string }) => {
@@ -119,12 +130,16 @@ function harness(choices: string[], scripts: { piEvents?: PiEvents; piCode?: num
 		},
 	}, {
 		spawnProcess,
+		registry: temp,
 		hunkCli: scripts.realHunk ? undefined : async () => JSON.stringify({ sessions: [{ pid: process.pid, sessionId: "hunk-session", repoRoot: scripts.realPiRoot ?? "/tmp/tree" }] }),
 	});
 	return {
 		run: (snapshot = review) => handler!({
-			review: { snapshot: () => snapshot },
-			dialogs: { select: async () => choices.shift() },
+			review: { snapshot: () => ({ ...snapshot }) },
+			dialogs: { select: async ({ options }: { options: string[] }) => {
+				const choice = choices.shift();
+				return typeof choice === "function" ? choice(options) : choice;
+			} },
 			notify: (message: string, level?: string) => notifications.push([message, level]),
 		}),
 		notifications,
@@ -209,6 +224,147 @@ test("a reply to an Agent Note goes to the same Main session without choosing ag
 	assert.deepEqual(piCalls(), []);
 });
 
+test("replacing Main sends the whole pending batch to the chosen Pi and keeps that target for this review", async (t) => {
+	const original = await listening(() => "accepted");
+	process.env.HUNK_PI_ENDPOINT = original.endpoint;
+	process.env.HUNK_PI_SESSION = "original";
+	const received: string[] = [];
+	const other: string[] = [];
+	for (const [name, id, cwd, inbox] of [
+		["Chosen\u001b[31m\nPi", "abc12345-one", process.cwd(), received],
+		["Other", "xyz12345-two", process.cwd(), other],
+		["Wrong folder", "elsewhere", temp, other],
+	] as const) {
+		const bridge = await startHunkBridge(id, async (prompt) => { inbox.push(prompt); return true; }, { cwd, name: () => name }, temp);
+		t.after(bridge.close);
+	}
+	t.after(() => {
+		delete process.env.HUNK_PI_ENDPOINT;
+		delete process.env.HUNK_PI_SESSION;
+	});
+	const dialogs: string[][] = [];
+	const ui = harness([MAIN, MAIN, (options) => {
+		dialogs.push(options);
+		return options.find((label) => label.startsWith("Chosen Pi"));
+	}]);
+	await ui.run();
+	await original.close();
+	const notes = [...review.notes, { ...review.notes[1], id: "reply" }, { ...review.notes[0], id: "new-root" }];
+	await ui.run({ ...review, notes });
+	await ui.run({ ...review, notes: [...notes, { ...review.notes[1], id: "later" }] });
+	assert.deepEqual(dialogs.map((options) => options.sort()), [[`Chosen Pi · abc12345 · PID ${process.pid}`, `Other · xyz12345 · PID ${process.pid}`]]);
+	assert.deepEqual(other, []);
+	assert.deepEqual(received.map((prompt) => JSON.parse(prompt.split("\n\n").at(-1)!).notes.map((note: { noteId: string }) => note.noteId)), [["reply", "new-root"], ["later"]]);
+});
+
+test("selecting the second of two identically named replacement Main sessions sends only to that session", async (t) => {
+	process.env.HUNK_PI_ENDPOINT = join(temp, "offline", "pi.sock");
+	process.env.HUNK_PI_SESSION = "original";
+	const received: string[] = [];
+	const candidates = [];
+	for (const id of ["abc12345-one", "abc12345-two"]) {
+		const bridge = await startHunkBridge(id, async () => { received.push(id); return true; }, { cwd: process.cwd(), name: () => "Main" }, temp);
+		candidates.push(bridge);
+		t.after(bridge.close);
+	}
+	t.after(() => {
+		delete process.env.HUNK_PI_ENDPOINT;
+		delete process.env.HUNK_PI_SESSION;
+	});
+	const dialogs: string[][] = [];
+	const ui = harness([MAIN, (options) => {
+		dialogs.push(options);
+		return options[1];
+	}]);
+	await ui.run();
+	assert.equal(dialogs[0]?.length, 2);
+	assert.notEqual(dialogs[0][0], dialogs[0][1]);
+	const second = candidates[0].endpoint < candidates[1].endpoint ? candidates[1] : candidates[0];
+	assert.deepEqual(received, [second.sessionId]);
+});
+
+test("cancelling the only replacement leaves Main pending without blocking Background", async (t) => {
+	await stateHome();
+	const original = await listening(() => "accepted");
+	process.env.HUNK_PI_ENDPOINT = original.endpoint;
+	process.env.HUNK_PI_SESSION = "original";
+	const received: string[] = [];
+	const replacement = await startHunkBridge("abc12345-one", async (prompt) => { received.push(prompt); return true; }, { cwd: process.cwd(), name: () => "One" }, temp);
+	t.after(async () => {
+		delete process.env.HUNK_PI_ENDPOINT;
+		delete process.env.HUNK_PI_SESSION;
+		delete process.env.XDG_STATE_HOME;
+		await replacement.close();
+	});
+	const updated = { ...review, notes: [...review.notes, { ...review.notes[1], id: "reply", summary: "Main follow-up" }, { ...review.notes[0], id: "fresh", summary: "Background only" }] };
+	const dialogs: string[][] = [];
+	const ui = harness([MAIN, BACKGROUND, (options) => { dialogs.push(options); return undefined; }, (options) => {
+		updated.stateRevision++;
+		return options[0];
+	}, (options) => options[0]]);
+	await ui.run();
+	await original.close();
+	await ui.run(updated);
+	await settled(ui.notifications, "posted a reply");
+	assert.deepEqual(dialogs, [[`One · abc12345 · PID ${process.pid}`]]);
+	assert.match(ui.piCalls()[0].child.stdin.written, /Background only/);
+	assert.deepEqual(received, []);
+	await ui.run(updated);
+	assert.match(ui.notifications.at(-1)![0], /review changed/i);
+	assert.deepEqual(received, []);
+	await ui.run(updated);
+	assert.equal(received.length, 1);
+	assert.match(received[0], /Main follow-up/);
+	assert.doesNotMatch(received[0], /Background only/);
+	assert.equal(ui.piCalls().length, 1);
+});
+
+test("a review edit during an unsuccessful replacement search leaves Background notes unsent", async (t) => {
+	let online = true;
+	const original = await listening(() => online ? "accepted" : "mismatch");
+	process.env.HUNK_PI_ENDPOINT = original.endpoint;
+	process.env.HUNK_PI_SESSION = "original";
+	const updated = { ...review, notes: [...review.notes, { ...review.notes[1], id: "reply" }, { ...review.notes[0], id: "fresh" }] };
+	const stale = await listening(() => {
+		updated.stateRevision++;
+		updated.notes = updated.notes.filter(({ id }) => id !== "fresh");
+		return "mismatch";
+	}, "/tmp");
+	t.after(async () => {
+		delete process.env.HUNK_PI_ENDPOINT;
+		delete process.env.HUNK_PI_SESSION;
+		await Promise.all([original.close(), stale.close()]);
+	});
+	t.after(() => rm(dirname(stale.endpoint), { recursive: true, force: true }));
+	await writeFile(join(temp, `${basename(dirname(stale.endpoint))}.json`), JSON.stringify({ sessionId: "stale", cwd: process.cwd() }), { mode: 0o600 });
+	const ui = harness([MAIN, BACKGROUND]);
+	await ui.run();
+	online = false;
+	await ui.run(updated);
+	assert.match(ui.notifications.at(-1)![0], /review changed/i);
+	assert.deepEqual(ui.piCalls(), []);
+	assert.ok(!ui.notifications.some(([message]) => message.startsWith("Queued")));
+});
+
+test("a receiver that loses its private directory after selection gets no notes", async (t) => {
+	process.env.HUNK_PI_ENDPOINT = join(temp, "offline", "pi.sock");
+	process.env.HUNK_PI_SESSION = "offline";
+	const received: string[] = [];
+	const pi = await startHunkBridge("main", async (prompt) => { received.push(prompt); return true; }, { cwd: process.cwd(), name: () => "Main" }, temp);
+	t.after(async () => {
+		delete process.env.HUNK_PI_ENDPOINT;
+		delete process.env.HUNK_PI_SESSION;
+		await pi.close();
+	});
+	const ui = harness([MAIN, async (options) => {
+		await chmod(dirname(pi.endpoint), 0o755);
+		return options[0];
+	}]);
+	await ui.run();
+	assert.deepEqual(received, []);
+	assert.match(ui.notifications.at(-1)![0], /private directory/);
+});
+
 test("Main refuses a frame enlarged by JSON escaping before connecting", async (t) => {
 	const main = await listening(() => "accepted");
 	let connections = 0;
@@ -275,13 +431,98 @@ test("an unreachable Main never starts Background and the notes stay selectable"
 	}
 });
 
-test("an explicit Main retry gives the same notes a new delivery ID", async () => {
+test("a connection error before send leaves notes eligible once Main goes offline", async (t) => {
+	const blocked = join(temp, "not-a-folder");
+	await writeFile(blocked, "");
+	process.env.HUNK_PI_ENDPOINT = join(blocked, "pi.sock");
+	process.env.HUNK_PI_SESSION = "original";
+	const received: string[] = [];
+	const candidate = await startHunkBridge("replacement", async (prompt) => { received.push(prompt); return true; }, { cwd: process.cwd(), name: () => "Replacement" }, temp);
+	t.after(async () => {
+		delete process.env.HUNK_PI_ENDPOINT;
+		delete process.env.HUNK_PI_SESSION;
+		await candidate.close();
+	});
+	const dialogs: string[][] = [];
+	const pickReplacement = (options: string[]) => { dialogs.push(options); return options[0]; };
+	const ui = harness([MAIN, (options) => options.includes(MAIN) ? MAIN : pickReplacement(options), pickReplacement]);
+	await ui.run();
+	assert.deepEqual(dialogs, []);
+	assert.deepEqual(received, []);
+	assert.match(ui.notifications.at(-1)![0], /notes were not sent/i);
+	await rm(blocked);
+	await ui.run();
+	assert.equal(dialogs.length, 1);
+	assert.equal(received.length, 1);
+	assert.match(received[0], /Why this\?/);
+});
+
+test("a definite rejection leaves notes eligible once Main goes offline", async (t) => {
+	const original = await startHunkBridge("original", async () => false);
+	const received: string[] = [];
+	const candidate = await startHunkBridge("replacement", async (prompt) => { received.push(prompt); return true; }, { cwd: process.cwd(), name: () => "Replacement" }, temp);
+	process.env.HUNK_PI_ENDPOINT = original.endpoint;
+	process.env.HUNK_PI_SESSION = original.sessionId;
+	t.after(async () => {
+		delete process.env.HUNK_PI_ENDPOINT;
+		delete process.env.HUNK_PI_SESSION;
+		await original.close();
+		await candidate.close();
+	});
+	let offeredReplacement = false;
+	const pickMain = (options: string[]) => {
+		if (options.includes(MAIN)) return MAIN;
+		offeredReplacement = true;
+		return options[0];
+	};
+	const ui = harness([pickMain, pickMain, pickMain]);
+	await ui.run();
+	assert.equal(offeredReplacement, false);
+	assert.deepEqual(received, []);
+	assert.match(ui.notifications.at(-1)![0], /notes were not sent/i);
+
+	await original.close();
+	await ui.run();
+	assert.equal(offeredReplacement, true);
+	assert.equal(received.length, 1);
+	assert.match(received[0], /Why this\?/);
+});
+
+test("losing a receipt keeps that note out of a replacement Main's batch", async (t) => {
+	const original = await listening(() => undefined);
+	process.env.HUNK_PI_ENDPOINT = original.endpoint;
+	process.env.HUNK_PI_SESSION = "original";
+	const received: string[] = [];
+	const candidate = await startHunkBridge("replacement", async (prompt) => { received.push(prompt); return true; }, { cwd: process.cwd(), name: () => "Replacement" }, temp);
+	t.after(async () => {
+		delete process.env.HUNK_PI_ENDPOINT;
+		delete process.env.HUNK_PI_SESSION;
+		await candidate.close();
+	});
+	const ui = harness([MAIN, MAIN, (options) => options[0]]);
+	const old = review.notes[0];
+	await ui.run({ ...review, notes: [old] });
+	await original.close();
+	assert.match(original.requests[0].prompt, /Why this\?/);
+	const mixed = { ...review, notes: [old, { ...old, id: "fresh" }] };
+	await ui.run(mixed);
+	await ui.run(mixed);
+	assert.deepEqual(received.map((prompt) => JSON.parse(prompt.split("\n\n").at(-1)!).notes.map(({ noteId }: { noteId: string }) => noteId)), [["fresh"]]);
+	assert.match(ui.notifications.at(-1)![0], /pending for their original Main/);
+	assert.deepEqual(ui.piCalls(), []);
+});
+
+test("an explicit Main retry after a generic error gives the same notes a new delivery ID", async (t) => {
 	let attempt = 0;
-	const main = await listening(() => ++attempt === 1 ? undefined : "accepted");
+	const main = await listening(() => ++attempt === 1 ? "error" : "accepted");
 	process.env.HUNK_PI_ENDPOINT = main.endpoint;
 	process.env.HUNK_PI_SESSION = "session-a";
 	try {
-		const { run, notifications, calls } = harness([MAIN, MAIN]);
+		const alternative: string[] = [];
+		const candidate = await startHunkBridge("alternative", async (prompt) => { alternative.push(prompt); return true; }, { cwd: process.cwd(), name: () => "Alternative" }, temp);
+		t.after(candidate.close);
+		const unexpected: string[][] = [];
+		const { run, notifications, calls } = harness([MAIN, (options) => { unexpected.push(options); return BACKGROUND; }]);
 		await run();
 		assert.equal(main.requests.length, 1);
 		assert.match(notifications[0][0], /did not confirm delivery/);
@@ -296,6 +537,8 @@ test("an explicit Main retry gives the same notes a new delivery ID", async () =
 		assert.equal(typeof firstId, "string");
 		assert.equal(typeof retryId, "string");
 		assert.notEqual(firstId, retryId);
+		assert.deepEqual(unexpected, []);
+		assert.deepEqual(alternative, []);
 		assert.deepEqual(notifications.at(-1), ["Sent to the launching Pi.", undefined]);
 		assert.deepEqual(calls, []);
 	} finally {
@@ -303,6 +546,86 @@ test("an explicit Main retry gives the same notes a new delivery ID", async () =
 		delete process.env.HUNK_PI_SESSION;
 		await main.close();
 	}
+});
+
+test("a successful Main retry does not replace a thread's accepted Background route", async (t) => {
+	let accepting = false;
+	const main = await listening(() => accepting ? "accepted" : undefined);
+	await stateHome();
+	process.env.HUNK_PI_ENDPOINT = main.endpoint;
+	process.env.HUNK_PI_SESSION = "session-a";
+	t.after(async () => {
+		delete process.env.HUNK_PI_ENDPOINT;
+		delete process.env.HUNK_PI_SESSION;
+		delete process.env.XDG_STATE_HOME;
+		await main.close();
+	});
+	const { run, notifications, piCalls } = harness([MAIN, BACKGROUND]);
+	const [root, child] = review.notes;
+	await run({ ...review, notes: [root] });
+	await run({ ...review, notes: [root, child] });
+	await settled(notifications, "posted a reply");
+	assert.match(piCalls()[0].child.stdin.written, /And this\?/);
+
+	accepting = true;
+	await run({ ...review, notes: [root, child] });
+	assert.deepEqual(notifications.at(-1), ["Sent to the launching Pi.", undefined]);
+	assert.match(main.requests.at(-1)!.prompt, /Why this\?/);
+	assert.doesNotMatch(main.requests.at(-1)!.prompt, /And this\?/);
+
+	notifications.length = 0;
+	await run({ ...review, notes: [root, child, { ...child, id: "follow-up", summary: "Still for Background" }] });
+	await settled(notifications, "posted a reply");
+	assert.match(piCalls()[1].child.stdin.written, /Still for Background/);
+	assert.deepEqual(piCalls()[1].args, piCalls()[0].args);
+	assert.equal(main.requests.length, 2);
+});
+
+test("Main leaves an unconfirmed note pending until the same thread's Background handoff finishes", { timeout: 5_000 }, async (t) => {
+	let accepting = false;
+	const main = await listening(() => accepting ? "accepted" : undefined);
+	await stateHome();
+	process.env.HUNK_PI_ENDPOINT = main.endpoint;
+	process.env.HUNK_PI_SESSION = "session-a";
+	t.after(async () => {
+		delete process.env.HUNK_PI_ENDPOINT;
+		delete process.env.HUNK_PI_SESSION;
+		delete process.env.XDG_STATE_HOME;
+		await main.close();
+	});
+	let receive!: (prompt: string) => void;
+	const received = new Promise<string>((resolve) => { receive = resolve; });
+	let release!: () => void;
+	const receipt = new Promise<void>((resolve) => { release = resolve; });
+	const { run, notifications, replyCalls } = harness([MAIN, BACKGROUND], {
+		piEvents: async (prompt) => {
+			receive(prompt);
+			await receipt;
+			return turnEvents(prompt);
+		},
+	});
+	const [root, child, agent] = review.notes;
+	const thread = { ...review, notes: [root, child] };
+	await run({ ...review, notes: [root] });
+	accepting = true;
+	try {
+		await run(thread);
+		assert.match(await received, /And this\?/);
+		assert.equal(main.requests.length, 1, "Main must not retry in the send that chose Background");
+		await run(thread);
+		assert.equal(main.requests.length, 1, "Main must not retry before Background accepts");
+	} finally {
+		release();
+		await settled(notifications, "posted a reply");
+	}
+
+	notifications.length = 0;
+	await run({ ...review, notes: [root, child, agent, { ...child, id: "follow-up", parentId: agent.id, summary: "Reply to Background" }] });
+	await settled(notifications, "posted a reply");
+	assert.equal(main.requests.length, 2);
+	const retry = JSON.parse(main.requests[1].prompt.split("\n\n").at(-1)!);
+	assert.deepEqual(retry.notes.map(({ noteId }: { noteId: string }) => noteId), [root.id]);
+	assert.equal(JSON.parse(replyCalls()[1].child.stdin.written).comments[0].replyTo, "follow-up");
 });
 
 test("choosing Background for a new thread does not redirect a Main reply in the same send", async (t) => {

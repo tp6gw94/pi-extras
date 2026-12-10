@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { AGENT_TOOL_DEFINITION, AGENT_TOOL_NAME, formatAgentResult } from "./agent.ts";
-import { launchTab } from "./herdr-launch.ts";
+import { launchTab, parseReviewTab, type ReviewTab } from "./herdr-launch.ts";
 import { childTurn } from "./native.ts";
 import { createOriginalDelivery } from "./original.ts";
 import { annotationsText, type Annotation } from "./quote.ts";
@@ -290,15 +290,14 @@ export default function annotation(pi: ExtensionAPI, deps: AnnotationDeps = {}):
 				setMainTool(true);
 				publishJson(join(dir, "connection.json"), connection);
 				const tabFile = join(dir, "tui-tab.json");
-				let tab: string | undefined;
+				let tab: ReviewTab | undefined;
 				try {
-					const saved: unknown = JSON.parse(readFileSync(tabFile, "utf8"));
-					if (typeof saved === "string") tab = saved;
+					tab = parseReviewTab(JSON.parse(readFileSync(tabFile, "utf8")));
 				} catch (error) {
 					if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 				}
 				const selected = await launchTab(pi, ctx.cwd, annotationDir, signal, env.HC_TERMINAL_ID, tab);
-				if (selected && !signal.aborted) publishJson(tabFile, selected);
+				if (!signal.aborted) publishJson(tabFile, selected);
 			})().catch((error) => {
 				if (!signal.aborted) throw error;
 			}).finally(() => {

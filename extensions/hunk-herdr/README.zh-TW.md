@@ -10,22 +10,22 @@
 
 在 Herdr 終端機執行 `/hunk-herdr`。pi-extras 會在有呼叫端終端機的 space 開新分頁執行 `hunk diff`，`folder` 設為這個 Pi 的工作目錄。Hunk 會以 Pi PATH 上的絕對路徑執行，所以沒有繼承該 PATH 的 login shell 也會跑到同一個 Hunk。
 
-分頁只會拿到一項能連回這個 Pi session 的能力。socket 位於私人的暫存目錄，Pi 在 `/new`、`/reload` 與離開時會移除它。
+在審閱畫面按 `q` 會結束 Hunk 並關閉審閱窗格。只有當它是分頁中最後一個窗格時，Herdr 才會關閉分頁。其他窗格和開啟審閱的 Pi 都會保留。
 
 ## 把註記送給 Pi
 
 在 Hunk 按 Ctrl+Enter。如果這批註記包含新留言串，請選擇目的地：
 
-- **Main (this Pi)** 把註記合併成一則訊息，送給開啟分頁的 Pi session。
+- **Main (this Pi)** 把這批要送給 Main 的註記合併成一則訊息。預設由開啟分頁的 Pi 接收。
 - **New Pi (background thread)** 在審閱中的 worktree 為每串留言啟動獨立的 Pi session。Pi 可以在 Hunk 貼回 Agent Note。
 
-Pi 收到某串留言的註記後，同一個 Hunk 視窗裡的後續回覆會送回原本的 Pi session。選單只影響這批註記裡的新留言串。
+Pi 收到註記後，同一串留言的後續回覆會沿用 Main 或 Background。目的地選單只影響這批註記裡的新留言串。
 
 Background 會沿用原本 Pi 的 Node 執行檔與 CLI 入口，不需要在 Herdr Desktop 登入 shell 的 PATH 上找到 `pi` 或 `node`。
 
-如果原本的 Pi 已離線或 session 不符，要送給 Main 的註記會留在待送出。只有尚未送達的留言串可以重選目的地。
+如果 Main 已離線或已切換對話，Hunk 會列出仍在執行、有載入本擴充功能，且工作資料夾與開啟審閱時相同的互動式 Pi。只要是同一個系統帳號，即使各個 Pi 的 `TMPDIR` 不同，Hunk 也找得到。即使只有一個，也要自己選。選定的 Pi 會成為這個 Hunk 視窗的 Main，接收這一批註記及原有 Main 留言串的後續回覆。已送達且未修改的註記不會重送。如果取消選擇或找不到可用的 Pi，要送給 Main 的註記會保留待送。
 
-Main 只在原本的 Pi 開始處理完全相符的 follow-up 使用者訊息後確認送達。如果 Pi 忙碌，等待結束時訊息仍在佇列，Main 就無法確認。Hunk 會把註記保留為待送出，但 Pi 仍可能處理這則訊息。重試前請先檢查原本的 Pi。
+Main 開始處理這則訊息時，Hunk 才會確認送達。如果 Main 忙碌，等待結束時訊息可能仍在排隊。重試前，請先確認該次送件指定的 Pi 是否已收到訊息。Hunk 只會把這些註記重送給同一個 Pi。如果這個 Pi 已關閉，這些註記會保留待送。其他註記仍可送給新的 Main 或背景 Pi。
 
 這個 Hunk 視窗只會停用 `send-to-pi` 這個 extension，因此舊的挑選器不會重複送出同一批註記。
 

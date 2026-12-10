@@ -86,6 +86,7 @@ async function setup(options: {
 	beforeSend?: () => void;
 	branch?: unknown[];
 	exec?: (...args: any[]) => any;
+	relativeHerdr?: boolean;
 	newSession?: ExtensionCommandContext["newSession"];
 } = {}) {
 	const commands = new Map<string, Handler>();
@@ -102,12 +103,15 @@ async function setup(options: {
 	const guard = () => {
 		if (stale) throw new Error("This extension ctx is stale after session replacement or reload.");
 	};
-	const exec = options.exec ?? (async (_command: string, args: string[]) => {
+	const herdr = options.relativeHerdr ? "/work/project/Herdr CLI/herdr-app" : "/opt/Herdr CLI/herdr-app";
+	const exec = options.exec ?? (async (command: string, args: string[]) => {
+		if (command === "/usr/bin/which") return { code: 0, stdout: `${options.relativeHerdr ? "Herdr CLI/herdr-app" : herdr}\n`, stderr: "", killed: false };
+		assert.equal(command, herdr);
 		execCalls.push(args);
 		if (args[0] === "ls") return { code: 0, stdout: '{"spaces":[]}', stderr: "", killed: false };
 		if (args[1] === "tab.new") {
 			tabs.push(JSON.parse(args[2]!) as TerminalTab);
-			return { code: 0, stdout: JSON.stringify({ tab: `tab-${tabs.length}` }), stderr: "", killed: false };
+			return { code: 0, stdout: JSON.stringify({ tab: `tab-${tabs.length}`, terminal: `term-${tabs.length}` }), stderr: "", killed: false };
 		}
 		return { code: 0, stdout: "{}", stderr: "", killed: false };
 	});
@@ -257,15 +261,17 @@ describe("native command surface", () => {
 	});
 
 	it("opens one terminal tab for concurrent calls and publishes the stable review connection", async () => {
-		const t = await setup();
+		const t = await setup({ relativeHerdr: true });
 		await Promise.all([t.launch(), t.launch()]);
 		assert.equal(t.tabs.length, 1);
 		const tab = t.tabs[0]!;
 		assert.equal(tab.name, "Pi Annotation");
 		assert.equal(tab.folder, "/work/project");
 		assert.equal(tab.argv[0], process.execPath);
-		assert.match(tab.argv[1]!, /\/bin\/pi-annotate\.mjs$/);
-		assert.deepEqual(tab.argv.slice(2), ["--annotation-dir", t.annotationDir]);
+		assert.equal(tab.argv[2], "/work/project/Herdr CLI/herdr-app");
+		assert.equal(tab.argv[3], process.execPath);
+		assert.match(tab.argv[4]!, /\/bin\/pi-annotate\.mjs$/);
+		assert.deepEqual(tab.argv.slice(5), ["--annotation-dir", t.annotationDir]);
 		assert.equal(tab.mod, undefined);
 		assert.equal(tab.props, undefined);
 		assert.equal(t.execCalls.filter((args) => args[0] === "do").length, 1);
@@ -289,44 +295,138 @@ describe("native command surface", () => {
 		assert.equal((await call(conn.port, conn.sessionId, "POST", "send", conn.token, { seq: 1, items: [{ quote: "x" }] })).status, 404);
 	});
 
-	it("reuses a cached tab and replaces malformed tab data", async () => {
+	it("replaces malformed cached tab data", async () => {
 		const root = tempRoot("native-annotation-cache-");
 		let opened = 0;
 		const t = await setup({
 			annotationDir: join(root, "annotation"),
-			exec: async (_command, args) => {
+			exec: async (command, args) => {
+				if (command === "/usr/bin/which") return { code: 1, stdout: "", stderr: "", killed: false };
 				if (args[0] === "ls") return { code: 0, stdout: '{"spaces":[]}', stderr: "", killed: false };
 				assert.equal(args[1], "tab.new");
-				return { code: 0, stdout: JSON.stringify({ tab: `tab-${++opened}` }), stderr: "", killed: false };
+				return { code: 0, stdout: JSON.stringify({ tab: `tab-${++opened}`, terminal: `term-${opened}` }), stderr: "", killed: false };
 			},
 		});
 		await t.launch();
 		const cacheFile = join(t.reviewDir(), "tui-tab.json");
-		for (const [saved, replacement] of [["{", "tab-2"], ['{"id":"stale"}', "tab-3"]] as const) {
+		const replacements = [
+			["{", { tab: "tab-2", terminal: "term-2" }],
+			['{"tab":"stale"}', { tab: "tab-3", terminal: "term-3" }],
+		] as const;
+		for (const [saved, replacement] of replacements) {
 			writeFileSync(cacheFile, saved);
 			await t.launch();
-			assert.equal(JSON.parse(readFileSync(cacheFile, "utf8")), replacement);
+			assert.deepEqual(JSON.parse(readFileSync(cacheFile, "utf8")), replacement);
 		}
 	});
 
-	it("selects the cached Herdr tab instead of opening another", async () => {
-		const root = tempRoot("native-annotation-reuse-");
-		const calls: string[][] = [];
+	it("opens a fresh review when a legacy cached tab only contains a user terminal", async () => {
+		const legacy = { id: "tab-saved", terminals: [{ terminal: "term-user" }] };
+		const opened = { tab: "tab-new", terminal: "term-review" };
+		const selected: string[] = [];
 		const t = await setup({
-			annotationDir: join(root, "annotation"),
-			exec: async (_command, args) => {
-				calls.push(args);
-				if (args[0] === "ls") return { code: 0, stdout: JSON.stringify({ spaces: [{ id: "space-1", tabs: [{ id: "tab-saved" }] }] }), stderr: "", killed: false };
-				if (args[0] === "do" && (args[1] === "space.select" || args[1] === "tab.select")) return { code: 0, stdout: "{}", stderr: "", killed: false };
-				throw new Error("unexpected Herdr command");
+			exec: async (command, args) => {
+				if (command === "/usr/bin/which") return { code: 1, stdout: "", stderr: "", killed: false };
+				let data: unknown = {};
+				if (args[0] === "ls") data = { spaces: [{ id: "space-1", tabs: [legacy] }] };
+				if (args[1] === "tab.new") data = opened;
+				if (args[1] === "pane.focus") selected.push(JSON.parse(args[2]).terminal);
+				return { code: 0, stdout: JSON.stringify(data), stderr: "", killed: false };
 			},
 		});
 		const dir = t.reviewDir();
 		mkdirSync(dir, { recursive: true });
-		writeFileSync(join(dir, "tui-tab.json"), JSON.stringify("tab-saved"));
+		const cache = join(dir, "tui-tab.json");
+		writeFileSync(cache, JSON.stringify(legacy.id));
 		await t.launch();
-		assert.deepEqual(calls.filter((args) => args[0] === "do").map((args) => args[1]), ["space.select", "tab.select"]);
-		assert.equal(calls.some((args) => args[1] === "tab.new"), false);
+		assert.deepEqual(selected, []);
+		assert.deepEqual(JSON.parse(readFileSync(cache, "utf8")), opened);
+	});
+
+	function movableReview() {
+		const sibling = { terminal: "term-user" };
+		const destination = { id: "tab-user", terminals: [sibling] };
+		const source = { id: "space-1", tabs: [] as typeof destination[] };
+		const spaces = [source, { id: "space-2", tabs: [destination] }];
+		let opens = 0;
+		let focused = sibling.terminal;
+		let beforeFocus = () => {};
+		const reply = (data: unknown) => ({ code: 0, stdout: JSON.stringify(data), stderr: "", killed: false });
+		const exec = (command: string, args: string[]) => {
+			if (command === "/usr/bin/which") return { ...reply(null), code: 1, stdout: "" };
+			if (args[0] === "ls") return reply({ spaces });
+			if (args[1] === "tab.new") {
+				const tab = `tab-${++opens}`;
+				const terminal = `term-${opens}`;
+				source.tabs.push({ id: tab, terminals: [{ terminal }] });
+				focused = terminal;
+				return reply({ tab, terminal });
+			}
+			if (args[1] === "pane.focus") {
+				beforeFocus();
+				const { terminal } = JSON.parse(args[2]!);
+				if (!spaces.some(space => space.tabs.some(tab => tab.terminals.some(slot => slot.terminal === terminal)))) {
+					return reply({ error: "Terminal has no pane" });
+				}
+				focused = terminal;
+				return reply({});
+			}
+			return reply({});
+		};
+		return {
+			exec,
+			opened: () => opens,
+			focused: () => focused,
+			move: () => {
+				destination.terminals.push(...source.tabs.pop()!.terminals);
+				focused = sibling.terminal;
+			},
+			quit: () => {
+				for (const space of spaces) {
+					for (const tab of space.tabs) tab.terminals = tab.terminals.filter(slot => slot.terminal !== "term-1");
+					space.tabs = space.tabs.filter(tab => tab.terminals.length);
+				}
+				focused = sibling.terminal;
+			},
+			onFocus: (action: () => void) => { beforeFocus = action; },
+		};
+	}
+
+	it("focuses the existing review after a move and opens a new one after it closes", async () => {
+		const herdr = movableReview();
+		const t = await setup({ exec: herdr.exec });
+		await t.launch();
+		const cache = join(t.reviewDir(), "tui-tab.json");
+		herdr.move();
+		await t.launch();
+		assert.equal(herdr.opened(), 1);
+		assert.equal(herdr.focused(), "term-1");
+		assert.deepEqual(JSON.parse(readFileSync(cache, "utf8")), { tab: "tab-user", terminal: "term-1" });
+		herdr.quit();
+		await t.launch();
+		assert.equal(herdr.opened(), 2);
+		assert.equal(herdr.focused(), "term-2");
+	});
+
+	it("opens a fresh review if the old terminal quits just before focus", async () => {
+		const herdr = movableReview();
+		const t = await setup({ exec: herdr.exec });
+		await t.launch();
+		herdr.onFocus(herdr.quit);
+		await t.launch();
+		assert.equal(herdr.opened(), 2);
+		assert.equal(herdr.focused(), "term-2");
+		assert.deepEqual(JSON.parse(readFileSync(join(t.reviewDir(), "tui-tab.json"), "utf8")), { tab: "tab-2", terminal: "term-2" });
+	});
+
+	it("surfaces a focus failure without opening a duplicate while the review is live", async () => {
+		const herdr = movableReview();
+		const t = await setup({ exec: herdr.exec });
+		await t.launch();
+		const error = new Error("Herdr focus timed out");
+		herdr.onFocus(() => { throw error; });
+		await assert.rejects(t.launch(), error);
+		assert.equal(herdr.opened(), 1);
 	});
 
 	it("reports malformed Herdr output as a command failure", async () => {
@@ -335,6 +435,7 @@ describe("native command surface", () => {
 			["ls", "null", /malformed JSON/],
 			["ls", '{"spaces":null}', /malformed space data/],
 			["tab.new", "{}", /contains no tab ID/],
+			["tab.new", '{"tab":"tab-1"}', /contains no terminal ID/],
 		] as const) {
 			const root = tempRoot("native-annotation-protocol-");
 			const t = await setup({
@@ -1072,7 +1173,8 @@ describe("native handoff", () => {
 		const started = deferred<void>();
 		const opened: TerminalTab[] = [];
 		const t = await setup({
-			exec: async (_command: string, args: string[], options: { signal?: AbortSignal }) => {
+			exec: async (command: string, args: string[], options: { signal?: AbortSignal }) => {
+				if (command === "/usr/bin/which") return { code: 1, stdout: "", stderr: "", killed: false };
 				if (args[0] === "ls") {
 					started.resolve();
 					await delay(80);
@@ -1080,7 +1182,7 @@ describe("native handoff", () => {
 					return { code: 0, stdout: '{"spaces":[]}', stderr: "", killed: false };
 				}
 				opened.push(JSON.parse(args[2]!) as TerminalTab);
-				return { code: 0, stdout: '{"tab":"tab-1"}', stderr: "", killed: false };
+				return { code: 0, stdout: '{"tab":"tab-1","terminal":"term-1"}', stderr: "", killed: false };
 			},
 			newSession: async () => {
 				await releaseSource();

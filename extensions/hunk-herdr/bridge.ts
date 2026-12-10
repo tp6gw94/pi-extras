@@ -1,7 +1,7 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { folderIdentity, mainRegistry, privateDirectory } from "./local-main.mjs";
+import { basename, join } from "node:path";
 import { MAIN_TIMEOUT_MS, MAX_FRAME_BYTES } from "./protocol.mjs";
 
 export type HunkBridge = {
@@ -10,8 +10,15 @@ export type HunkBridge = {
 	close(): Promise<void>;
 };
 
-export async function startHunkBridge(sessionId: string, receive: (prompt: string, signal: AbortSignal) => Promise<boolean>): Promise<HunkBridge> {
-	const root = await mkdtemp(join(tmpdir(), "pi-hunk-"));
+export async function startHunkBridge(sessionId: string, receive: (prompt: string, signal: AbortSignal) => Promise<boolean>, main?: { cwd: string; name(): string | undefined }, registry = mainRegistry()): Promise<HunkBridge> {
+	const cwd = main && await realpath(main.cwd);
+	const identity = cwd && await folderIdentity(cwd);
+	if (main) {
+		await mkdir(registry, { mode: 0o700, recursive: true });
+		if (!privateDirectory(await lstat(registry))) throw new Error("The Pi registry is not a private directory owned by this user.");
+	}
+	const root = await mkdtemp("/tmp/pi-hunk-");
+	const record = join(registry, `${basename(root)}.json`);
 	const endpoint = join(root, "pi.sock");
 	const clients = new Set<Socket>();
 	let live = true;
@@ -41,17 +48,26 @@ export async function startHunkBridge(sessionId: string, receive: (prompt: strin
 				return respond(socket, "error");
 			}
 			if (!request || typeof request !== "object" || Array.isArray(request)) return respond(socket, "error");
-			const { sessionId: target, prompt } = request as { sessionId?: unknown; prompt?: unknown };
-			if (!live || target !== sessionId || typeof prompt !== "string") {
-				return respond(socket, "mismatch");
+			const frame = request as { type?: unknown; sessionId?: unknown; cwd?: unknown; identity?: unknown; prompt?: unknown };
+			if (!live || frame.sessionId !== sessionId) return respond(socket, "mismatch");
+			if ((frame.type === "probe" || frame.cwd !== undefined) && (!cwd || frame.cwd !== cwd || frame.identity !== identity)) return respond(socket, "mismatch");
+			if (cwd) {
+				const currentIdentity = await folderIdentity(cwd).catch(() => undefined);
+				if (socket.destroyed) return;
+				if (currentIdentity !== identity || !live) return respond(socket, "mismatch");
 			}
+			if (frame.type === "probe" && main) {
+				return socket.end(`${JSON.stringify({ status: "live", sessionId, cwd, pid: process.pid, name: main.name() })}\n`);
+			}
+			const { prompt } = frame;
+			if (frame.type !== "send" || typeof prompt !== "string") return respond(socket, "error");
 			const receipt = new AbortController();
 			const abort = () => receipt.abort();
 			const timer = setTimeout(abort, MAIN_TIMEOUT_MS);
 			socket.once("close", abort);
 			try {
 				const accepted = await receive(prompt, receipt.signal);
-				if (live && !socket.destroyed) respond(socket, accepted && !receipt.signal.aborted ? "accepted" : "error");
+				if (live && !socket.destroyed) respond(socket, receipt.signal.aborted ? "error" : accepted ? "accepted" : "not_submitted");
 			} catch {
 				if (live && !socket.destroyed) respond(socket, "error");
 			} finally {
@@ -61,23 +77,41 @@ export async function startHunkBridge(sessionId: string, receive: (prompt: strin
 		});
 	});
 
-	await new Promise<void>((resolve, reject) => {
-		listener.once("error", reject);
-		listener.listen(endpoint, () => {
-			listener.removeListener("error", reject);
-			resolve();
-		});
-	});
+	async function teardown(registration: string) {
+		live = false;
+		try {
+			if (main) await rm(registration, { force: true });
+		} finally {
+			for (const socket of clients) socket.destroy();
+			try {
+				if (listener.listening) await new Promise<void>((resolve, reject) => listener.close((error) => error ? reject(error) : resolve()));
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		}
+	}
 
+	try {
+		await new Promise<void>((resolve, reject) => {
+			listener.once("error", reject);
+			listener.listen(endpoint, () => {
+				listener.removeListener("error", reject);
+				resolve();
+			});
+		});
+		if (main) {
+			await writeFile(`${record}.tmp`, JSON.stringify({ sessionId, cwd }), { mode: 0o600, flag: "wx" });
+			await rename(`${record}.tmp`, record);
+		}
+	} catch (error) {
+		await teardown(`${record}.tmp`);
+		throw error;
+	}
+
+	let closing: Promise<void> | undefined;
 	return {
 		endpoint,
 		sessionId,
-		async close() {
-			if (!live) return;
-			live = false;
-			for (const socket of clients) socket.destroy();
-			await new Promise<void>((resolve) => listener.close(() => resolve()));
-			await rm(root, { recursive: true, force: true });
-		},
+		close: () => closing ??= teardown(record),
 	};
 }

@@ -1,15 +1,11 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir } from "node:fs/promises";
-import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { MAIN_TIMEOUT_MS, MAX_FRAME_BYTES } from "./protocol.mjs";
+import { DeliveryUnconfirmed, discoverMain, MainOffline, sendToMain } from "./local-main.mjs";
 const MAIN = "Main (this Pi)";
 const BACKGROUND = "New Pi (background thread)";
-
-class HunkUnreachable extends Error {}
-class HunkDeliveryUnconfirmed extends Error {}
 
 const stateRoot = () => join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "hunk", "herdr-threads");
 
@@ -83,55 +79,6 @@ function backgroundPrompt({ title, sessionId, worktree, notes }) {
 
 function hunkReply(text) {
 	return text.match(/^HUNK_REPLY\r?\n([\s\S]+)$/)?.[1]?.trim() || null;
-}
-
-function sendToMain({ endpoint, sessionId, prompt }) {
-	const frame = `${JSON.stringify({ type: "send", sessionId, prompt })}\n`;
-	if (Buffer.byteLength(frame) > MAX_FRAME_BYTES) return Promise.reject(new Error("The Hunk message is too large for Pi."));
-	return new Promise((resolve, reject) => {
-		let connected = false;
-		let settled = false;
-		let input = "";
-		const socket = createConnection(endpoint);
-		socket.setEncoding("utf8");
-		const timer = setTimeout(fail, MAIN_TIMEOUT_MS);
-		function finish() {
-			settled = true;
-			clearTimeout(timer);
-			socket.destroy();
-		}
-		function fail() {
-			if (settled) return;
-			finish();
-			reject(connected
-				? new HunkDeliveryUnconfirmed("Pi did not confirm delivery. Check the launching Pi before retrying.")
-				: new HunkUnreachable("The launching Pi is not listening. It was closed or reloaded. Notes were not sent."));
-		}
-		socket.once("connect", () => {
-			connected = true;
-			socket.write(frame);
-		});
-		socket.on("data", (text) => {
-			input += text;
-			if (input.length > MAX_FRAME_BYTES) return fail();
-			const end = input.indexOf("\n");
-			if (end === -1) return;
-			let status;
-			try {
-				status = JSON.parse(input.slice(0, end)).status;
-			} catch {
-				return fail();
-			}
-			finish();
-			if (status === "mismatch") return reject(new Error("The launching Pi changed before delivery. Notes were not sent."));
-			if (status !== "accepted") {
-				return reject(new HunkDeliveryUnconfirmed("Pi did not confirm delivery. Check the launching Pi before retrying."));
-			}
-			resolve();
-		});
-		socket.once("end", fail);
-		socket.once("error", fail);
-	});
 }
 
 function isObject(value) {
@@ -238,10 +185,13 @@ export default function (hunk, options = {}) {
 		execFile(hunkExecutable, args, { maxBuffer: 16 * 1024 * 1024 }, (error, stdout) => (error ? reject(error) : resolve(stdout)));
 	}));
 	const sent = new Map();
+	const uncertain = new Map();
 	const threadDestinations = new Map();
 	const reserved = new Set();
 	const inFlight = new Set();
 	const queues = new Map();
+	const launcher = { endpoint: process.env.HUNK_PI_ENDPOINT, sessionId: process.env.HUNK_PI_SESSION };
+	let main = launcher;
 	let sending = false;
 	let title = "";
 
@@ -258,7 +208,7 @@ export default function (hunk, options = {}) {
 
 		const reportError = (error) => ctx.notify(
 			`Could not prepare the Pi handoff: ${error instanceof Error ? error.message : String(error)}`,
-			error instanceof HunkDeliveryUnconfirmed ? "warning" : "error",
+			error instanceof DeliveryUnconfirmed ? "warning" : "error",
 		);
 		sending = true;
 		try {
@@ -268,54 +218,95 @@ export default function (hunk, options = {}) {
 				return ctx.notify("This Hunk window is not registered with a Git worktree. Notes were not sent.", "error");
 			}
 
-			const routed = pending.map((note) => ({
-				note,
-				destination: threadDestinations.get(note.threadKey) ?? (inFlight.has(note.threadKey) ? BACKGROUND : undefined),
-			}));
+			const warnHeld = () => ctx.notify("Notes without a receipt remain pending for their original Main Pi. Check that Pi before retrying.", "warning");
+			const routed = pending.flatMap((note) => {
+				const attempted = uncertain.get(note.noteId);
+				if (attempted && (attempted.endpoint !== main.endpoint || attempted.sessionId !== main.sessionId)) return [];
+				return [{ note, destination: attempted ? MAIN : threadDestinations.get(note.threadKey) ?? (inFlight.has(note.threadKey) ? BACKGROUND : undefined) }];
+			});
+			if (routed.length !== pending.length) warnHeld();
 			let newThreadDestination;
 			if (routed.some(({ destination }) => !destination)) {
 				newThreadDestination = await ctx.dialogs.select({ title: "Choose Pi for new Hunk threads", options: [MAIN, BACKGROUND] });
 				if (!newThreadDestination) return;
 			}
-			const current = ctx.review.snapshot();
-			if (current?.generation !== review.generation || current.stateRevision !== review.stateRevision) {
-				return ctx.notify("The review changed. Run Send to Pi again.", "warning");
-			}
+			const reviewChanged = () => {
+				const current = ctx.review.snapshot();
+				return current?.generation !== review.generation || current.stateRevision !== review.stateRevision;
+			};
+			const warnChanged = () => ctx.notify("The review changed. Run Send to Pi again.", "warning");
+			if (reviewChanged()) return warnChanged();
 
 			const reviewTitle = title;
 			const payload = (group) => group.map(({ noteId, feedback }) => ({ noteId, ...feedback }));
 			const markSent = (group, destination) => {
 				for (const note of group) {
+					uncertain.delete(note.noteId);
 					sent.set(note.noteId, note.body);
-					threadDestinations.set(note.threadKey, destination);
+					if (!threadDestinations.has(note.threadKey)) threadDestinations.set(note.threadKey, destination);
 				}
 			};
-			const mainNotes = [];
+			const mainCandidates = [];
 			const backgroundThreads = new Map();
+			const newBackgroundThreads = new Set();
 			for (const { note, destination } of routed) {
 				if ((destination ?? newThreadDestination) === MAIN) {
-					mainNotes.push(note);
+					mainCandidates.push(note);
 					continue;
 				}
+				if (!destination) newBackgroundThreads.add(note.threadKey);
 				const group = backgroundThreads.get(note.threadKey);
 				if (group) group.push(note);
 				else backgroundThreads.set(note.threadKey, [note]);
 			}
 
+			const mainNotes = mainCandidates.filter((note) => !uncertain.has(note.noteId)
+				|| !(inFlight.has(note.threadKey) || newBackgroundThreads.has(note.threadKey)));
+			if (mainNotes.length !== mainCandidates.length) {
+				ctx.notify("Main notes without a receipt remain pending. Retry after the Background handoff finishes.", "warning");
+			}
 			if (mainNotes.length) {
-				const endpoint = process.env.HUNK_PI_ENDPOINT;
-				const sessionId = process.env.HUNK_PI_SESSION;
 				try {
-					if (!endpoint || !sessionId) throw new Error("This Hunk window has no Pi endpoint. Reopen it with /hunk-herdr.");
-					await sendToMain({ endpoint, sessionId, prompt: mainPrompt({ title: reviewTitle, worktree: origin.repoRoot, sessionId: origin.sessionId, notes: payload(mainNotes), hunkExecutable }) });
-					markSent(mainNotes, MAIN);
-					ctx.notify("Sent to the launching Pi.");
+					if (!main.endpoint || !main.sessionId) throw new Error("This Hunk window has no Pi endpoint. Reopen it with /hunk-herdr.");
+					const deliver = async (group) => {
+						const prompt = mainPrompt({ title: reviewTitle, worktree: origin.repoRoot, sessionId: origin.sessionId, notes: payload(group), hunkExecutable });
+						try {
+							await sendToMain(main, prompt);
+						} catch (error) {
+							if (error instanceof DeliveryUnconfirmed) for (const note of group) uncertain.set(note.noteId, main);
+							throw error;
+						}
+						markSent(group, MAIN);
+						ctx.notify(main === launcher ? "Sent to the launching Pi." : `Sent to ${main.label}.`);
+					};
+					try {
+						await deliver(mainNotes);
+					} catch (error) {
+						if (!(error instanceof MainOffline)) throw error;
+						const eligible = mainNotes.filter((note) => !uncertain.has(note.noteId));
+						if (eligible.length !== mainNotes.length) warnHeld();
+						if (eligible.length) {
+							const candidates = await discoverMain(".", options.registry);
+							if (!candidates.length) throw new Error(`${error.message} No live Main Pi in this folder. Main notes remain unsent.`);
+							const choices = candidates.map((candidate, index) =>
+								candidates.some((other) => other !== candidate && other.label === candidate.label)
+									? { ...candidate, label: `${candidate.label} (${index + 1})` }
+									: candidate);
+							const choice = await ctx.dialogs.select({ title: "Choose a replacement Main Pi for this Hunk window", options: choices.map(({ label }) => label) });
+							if (reviewChanged()) return warnChanged();
+							const target = choices.find(({ label }) => label === choice);
+							if (!target) throw new Error("No Main Pi selected. Main notes remain unsent.");
+							main = target;
+							await deliver(eligible);
+						}
+					}
 				} catch (error) {
 					reportError(error);
 				}
 			}
 
 			if (!backgroundThreads.size) return;
+			if (mainNotes.length && reviewChanged()) return warnChanged();
 			const launchArgv = process.env.HUNK_PI_ARGV;
 			if (!launchArgv) throw new Error("This Hunk window has no Pi launch command. Reopen it with /hunk-herdr.");
 			const piArgv = JSON.parse(launchArgv);

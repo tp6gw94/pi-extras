@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { startHunkBridge, type HunkBridge } from "./bridge.ts";
 import { openHunkTab, resolveHerdr, resolveHunk } from "./herdr.ts";
 
@@ -10,8 +10,7 @@ const HERDR_APP_PATH = join(homedir(), ".local", "bin", "herdr-app");
 
 type PendingReceipt = { sessionId: string; prompt: string; accept: () => void };
 
-export default function (pi: ExtensionAPI) {
-	let bridge: HunkBridge | undefined;
+export default function (pi: ExtensionAPI, registry?: string) {
 	let starting: Promise<HunkBridge> | undefined;
 	let generation = 0;
 	let pending: PendingReceipt | undefined;
@@ -41,6 +40,24 @@ export default function (pi: ExtensionAPI) {
 		if (text === pending.prompt) pending.accept();
 	});
 
+	function ensureBridge(ctx: ExtensionContext) {
+		if (starting) return starting;
+		const active = generation;
+		const sessionId = ctx.sessionManager.getSessionId();
+		const receiveIfLive = (prompt: string, signal: AbortSignal) => active === generation
+			? receive(sessionId, prompt, signal)
+			: Promise.resolve(false);
+		const main = ctx.mode === "tui" ? { cwd: ctx.cwd, name: () => ctx.sessionManager.getSessionName() } : undefined;
+		const attempt = startHunkBridge(sessionId, receiveIfLive, main, registry);
+		starting = attempt;
+		attempt.catch(() => { if (starting === attempt) starting = undefined; });
+		return attempt;
+	}
+
+	pi.on("session_start", async (_event, ctx) => {
+		if (ctx.mode === "tui") await ensureBridge(ctx);
+	});
+
 	const exec = (command: string, args: string[]) => pi.exec(command, args, { timeout: 15000 });
 
 	pi.registerCommand("hunk-herdr", {
@@ -51,7 +68,6 @@ export default function (pi: ExtensionAPI) {
 				ctx.ui.notify("Herdr did not provide HC_TERMINAL_ID. Run /hunk-herdr inside a Herdr terminal.", "error");
 				return;
 			}
-			const sessionId = ctx.sessionManager.getSessionId();
 			const active = generation;
 			const ended = "This Pi session ended while opening Hunk.";
 			const assertActive = () => {
@@ -60,28 +76,14 @@ export default function (pi: ExtensionAPI) {
 			try {
 				const [hunk, herdr] = await Promise.all([resolveHunk(exec), resolveHerdr(exec, HERDR_APP_PATH)]);
 				assertActive();
-				let started = bridge;
-				if (!started) {
-					if (!starting) {
-						const attempt = startHunkBridge(sessionId, async (prompt, signal) => {
-							assertActive();
-							return receive(sessionId, prompt, signal);
-						});
-						starting = attempt;
-						attempt.catch(() => {
-							if (starting === attempt) starting = undefined;
-						});
-					}
-					started = await starting;
-					if (active !== generation) await started.close();
-					assertActive();
-					bridge = started;
-				}
+				const started = await ensureBridge(ctx);
+				assertActive();
 				const tab = await openHunkTab({
 					run: (args) => {
 						assertActive();
 						return exec(herdr, args);
 					},
+					herdr,
 					terminal,
 					cwd: ctx.cwd,
 					hunk,
@@ -101,9 +103,9 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async () => {
 		generation++;
-		const current = bridge;
-		bridge = undefined;
+		const current = starting;
 		starting = undefined;
-		await current?.close();
+		const started = await current?.catch(() => undefined);
+		await started?.close();
 	});
 }

@@ -30,12 +30,13 @@ test("Pi awaits source shutdown before handing the annotation server to a replac
 		const services = await createAgentSessionServices({ cwd, agentDir, modelRuntime, settingsManager: SettingsManager.inMemory(), resourceLoaderOptions: {
 			noExtensions: true, noSkills: true, noThemes: true, noPromptTemplates: true,
 			extensionFactories: [(pi) => {
-				annotation({ ...pi, exec: async (_command, args) => {
+				annotation({ ...pi, exec: async (command, args) => {
+					if (command === "/usr/bin/which") return { code: 0, stdout: "/fixture/bin/herdr-app\n", stderr: "", killed: false };
 					if (args[0] === "ls") return { code: 0, stdout: '{"spaces":[]}', stderr: "", killed: false };
 					const digest = createHash("sha256").update(sessionManager.getSessionId()).digest("hex");
 					const connectionFile = join(root, "annotation", "herdr", digest, "connection.json");
 					connections.push(JSON.parse(readFileSync(connectionFile, "utf8")));
-					return { code: 0, stdout: '{"tab":"fixture"}', stderr: "", killed: false };
+					return { code: 0, stdout: '{"tab":"fixture","terminal":"fixture-terminal"}', stderr: "", killed: false };
 				} }, { annotationDir: join(root, "annotation"), env: {} });
 				if (sessionManager === initial) pi.on("session_shutdown", async () => {
 					shuttingDown.resolve();

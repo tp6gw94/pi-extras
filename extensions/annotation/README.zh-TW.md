@@ -29,7 +29,9 @@ App 只會在這個確切目錄尋找進行中的 Pi session，不會往上或�
 
 ### 在 Herdr 開啟 App
 
-在 Herdr 桌面版的本機 Pi session 執行 `/annotate-herdr`。指令會用來源 session 的工作目錄，在 Herdr 終端機分頁開啟 App。再次執行會回到既有的終端機分頁。切換 Herdr 面板的焦點，不會改變 App 裡選好的 Pi。
+在 Herdr 桌面版的本機 Pi session 執行 `/annotate-herdr`。指令會用來源 session 的工作目錄，在 Herdr 終端機分頁開啟 App。再次執行會回到仍開著的 App。切換 Herdr 面板的焦點，不會改變 App 裡選好的 Pi。
+
+如果是用 `/annotate-herdr` 開啟的，按 `q` 會結束審閱並關閉審閱面板。只有在審閱面板是分頁裡最後一個面板時，Herdr 才會關閉分頁。
 
 要自己開分頁，可以用 Herdr CLI。執行檔路徑必須是絕對路徑：
 
