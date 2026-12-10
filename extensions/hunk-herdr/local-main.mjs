@@ -11,7 +11,7 @@ export class DeliveryUnconfirmed extends Error {
 	constructor() { super("Pi did not confirm delivery. Check the Main Pi before retrying."); }
 }
 
-export const mainRegistry = () => join(userInfo().homedir, ".pi-hunk-main");
+export const mainRegistry = () => join(userInfo().homedir, ".pi", "hunk-main");
 
 export async function folderIdentity(folder) {
 	const { dev, ino } = await stat(folder, { bigint: true });
